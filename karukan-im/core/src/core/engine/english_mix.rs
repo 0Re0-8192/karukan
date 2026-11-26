@@ -203,25 +203,59 @@ fn at_edge(run: &str, i: usize, end: usize) -> bool {
     i == 0 && (end == run.len() || AFTER_NOUN.iter().any(|p| run[end..].starts_with(p)))
 }
 
+/// How many letters at the head of `tok` (letters right after a digit) end
+/// a model number: one to three consonants, kana after them, and no word of
+/// three letters or more starting the letters (3055c|doraiba-, not 14|pro).
+fn model_suffix(tok: &str, kana: impl Fn(&str) -> bool) -> Option<usize> {
+    let low = tok.to_ascii_lowercase();
+    if kana(&low) || (3..=low.len()).any(|e| listed(&low[..e], &low[e..])) {
+        return None;
+    }
+    (1..=3.min(low.len().saturating_sub(1)))
+        .take_while(|&k| !low[..k].bytes().any(|b| b"aeiou".contains(&b)))
+        .find(|&k| kana(&low[k..]))
+}
+
 /// Whether a listed word that passes `test` sits anywhere in the letters of
 /// `raw` (lowercase; other keys break the runs). `test` is told whether the
 /// word stands at the edge of its run of letters ([`at_edge`]).
 pub(super) fn contains_word(raw: &str, test: impl Fn(&str, bool) -> bool) -> bool {
-    raw.split(|c: char| !c.is_ascii_alphabetic()).any(|run| {
-        let run = run.to_ascii_lowercase();
-        (0..run.len()).any(|i| {
+    contains_word_after(raw, |w, edge, _| test(w, edge))
+}
+
+/// [`contains_word`], `test` also told whether the run of letters follows a
+/// digit.
+pub(super) fn contains_word_after(raw: &str, test: impl Fn(&str, bool, bool) -> bool) -> bool {
+    let b = raw.as_bytes();
+    let mut at = 0;
+    while at < b.len() {
+        if !b[at].is_ascii_alphabetic() {
+            at += 1;
+            continue;
+        }
+        let start = at;
+        while at < b.len() && b[at].is_ascii_alphabetic() {
+            at += 1;
+        }
+        let after_digit = start > 0 && b[start - 1].is_ascii_digit();
+        let run = raw[start..at].to_ascii_lowercase();
+        let found = (0..run.len()).any(|i| {
             ((i + MIN_WORD)..=run.len()).any(|end| {
                 let w = &run[i..end];
-                listed(w, &run[end..]) && test(w, at_edge(&run, i, end))
+                listed(w, &run[end..]) && test(w, at_edge(&run, i, end), after_digit)
             })
-        })
-    })
+        });
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 /// Best split of `raw` (ASCII letters) into pieces, or `None` when it has no
 /// English word or does not split at all. `kana` says whether a run of
 /// keystrokes is complete kana on its own; `foreign` whether a listed word
-/// that reads as kana is still English (see `InputMethodEngine::is_foreign`;
+/// that reads as kana is still English (see `InputMethodEngine::is_foreign_after`;
 /// told whether the word stands at the edge of `raw`, [`at_edge`]), which
 /// lets it win like a product name.
 pub(super) fn split(
@@ -386,27 +420,37 @@ impl InputMethodEngine {
     /// run the letters of Japanese words fall into English ones all the time
     /// (しんしゃで holds `shade`, されたいんたー `retain`), so there the
     /// dictionary test is not made.
-    pub(super) fn is_foreign(&self, word: &str, at_start: bool) -> bool {
+    ///
+    /// Right after a digit (`after_digit`) the kana are often a counter and a
+    /// particle (3|shade is 3社で), so there kana that split into a
+    /// dictionary word and a particle are Japanese too.
+    pub(super) fn is_foreign_after(&self, word: &str, at_start: bool, after_digit: bool) -> bool {
         if unnatural_spelling(word) {
             return true;
         }
         let Some(k) = self.kana_of(word) else {
             return false;
         };
-        impossible_small_kana(&k)
-            || (at_start
-                && word.len() >= 5
-                && [self.dicts.user.as_ref(), self.dicts.system.as_ref()]
-                    .into_iter()
-                    .flatten()
-                    .all(|d| d.exact_match_search(&k).is_none()))
+        let known = |k: &str| {
+            [self.dicts.user.as_ref(), self.dicts.system.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|d| d.exact_match_search(k).is_some())
+        };
+        let counted = || {
+            after_digit
+                && ["で", "が", "を", "に", "は", "の", "と", "も", "へ", "や"]
+                    .iter()
+                    .any(|p| k.strip_suffix(p).is_some_and(|w| !w.is_empty() && known(w)))
+        };
+        impossible_small_kana(&k) || (at_start && word.len() >= 5 && !known(&k) && !counted())
     }
 
     /// Whether the keys hold a listed word that is English though it reads
-    /// as kana (see [`Self::is_foreign`]).
+    /// as kana (see [`Self::is_foreign_after`]).
     pub(super) fn has_foreign_word(&self, raw: &str) -> bool {
-        contains_word(raw, |w, at_start| {
-            self.kana_of(w).is_some() && self.is_foreign(w, at_start)
+        contains_word_after(raw, |w, at_start, after_digit| {
+            self.kana_of(w).is_some() && self.is_foreign_after(w, at_start, after_digit)
         })
     }
 
@@ -436,7 +480,9 @@ impl InputMethodEngine {
         let is_blank = |c: char| c == ' ' || c == '\u{3000}';
         let kana = |run: &str| self.kana_of(run).is_some();
         let learned = |w: &str| self.corrections.is_known(w);
-        let foreign = |w: &str, at_start: bool| self.is_foreign(w, at_start);
+        let foreign_after = |w: &str, at_start: bool, after_digit: bool| {
+            self.is_foreign_after(w, at_start, after_digit)
+        };
         let mut parts: Vec<Part> = Vec::new();
         let push_gap = |gap: &str, parts: &mut Vec<Part>| {
             let mut rest = gap;
@@ -474,7 +520,21 @@ impl InputMethodEngine {
                     1 => parts.push(Part::Blank(tok.to_string())),
                     2 => parts.push(Part::Mark(tok.to_string())),
                     3 => parts.push(Part::Number(tok.to_string())),
-                    _ => match split(tok, kana, learned, foreign) {
+                    // a few consonants right after a digit, then kana, with no
+                    // word at the head of the letters, are the end of a model
+                    // number (3055c|doraiba-, 1441cc|dearu); 14|pro, 1|lesson
+                    // start with a word and are looked up as usual
+                    _ if matches!(parts.last(), Some(Part::Number(_)))
+                        && model_suffix(tok, kana).is_some() =>
+                    {
+                        let k = model_suffix(tok, kana).unwrap_or(0);
+                        parts.push(Part::Number(tok[..k].to_string()));
+                        parts.push(Part::Kana(tok[k..].to_string(), false));
+                    }
+                    _ => match split(tok, kana, learned, {
+                        let after_digit = matches!(parts.last(), Some(Part::Number(_)));
+                        move |w: &str, at_start: bool| foreign_after(w, at_start, after_digit)
+                    }) {
                         Some(ps) => parts.extend(ps.into_iter().map(|p| match p {
                             Piece::English(w) => Part::Word(w),
                             Piece::Kana(k) | Piece::Typed(k) => Part::Kana(k, false),

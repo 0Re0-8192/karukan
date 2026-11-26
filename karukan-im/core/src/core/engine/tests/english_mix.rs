@@ -516,3 +516,45 @@ fn a_listed_word_is_not_cut_short_or_run_on() {
         "{text:?}"
     );
 }
+
+#[test]
+fn letters_right_after_a_digit_that_read_as_kana_are_no_english() {
+    // 3|shade is 3社で, and 3055c|doraiba- a model number before ドライバー
+    for typed in ["3shade", "3055cdoraiba-", "1441ccdearu"] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        engine.dicts.system = Some(std::sync::Arc::new(dict_from_json(
+            r#"[{"reading":"しゃ","candidates":[{"surface":"社","score":1.0}]}]"#,
+        )));
+        type_str(&mut engine, typed);
+        assert!(
+            !engine.has_foreign_word(&engine.raw_keys.clone()),
+            "{typed}"
+        );
+        let list = candidates_after_space(&mut engine);
+        assert!(
+            !list
+                .first()
+                .is_some_and(|f| f.contains("shade") || f.contains("driver")),
+            "{typed}: {list:?}"
+        );
+    }
+}
+
+#[test]
+fn a_word_reading_as_kana_right_after_a_digit_is_still_english() {
+    // せあそん, れっそん split into no word and particle
+    for raw in ["2012season", "1lesson"] {
+        let engine = InputMethodEngine::new();
+        assert!(engine.has_foreign_word(raw), "{raw}");
+    }
+}
+
+#[test]
+fn a_word_right_after_a_digit_is_still_english() {
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_str(&mut engine, "64bitbannno");
+    let list = candidates_after_space(&mut engine);
+    assert!(list.iter().any(|t| t.starts_with("64bit")), "{list:?}");
+}
