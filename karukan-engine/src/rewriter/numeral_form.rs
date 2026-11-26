@@ -25,7 +25,10 @@ const SMALL_UNIT: &str = "十百千";
 const BIG_UNIT: &str = "万億兆";
 
 /// Counters a number is counted with (the char right after it).
-const COUNTERS: &str = "年月日時分秒週代世期巻号回度位番人名個つ枚本冊台匹頭羽杯件点歳才倍割階円軒戸社校席曲話章節条項局戦勝敗打球部種品着足段歩弾次版線級石対箇所%％";
+const COUNTERS: &str = "年月日時分秒週代世期巻号回度位番人名個つ枚本冊台匹頭羽杯件点歳才倍割階円軒戸社校席曲話章節条項局戦勝敗打球部種品着足段歩弾次版線級石対周箇所%％";
+/// Kanji that go on with a count after its counter (一年後, 二回目, 三日間,
+/// 五年度, 一人当たり, 百円玉). Any other kanji there makes the whole a name.
+const SUFFIXES: &str = "間目生後前世紀類度様代藩位戦大制作号機線地半頃中以程余内外末初毎当弱強超増減連勝敗差着手版次期日時分秒年月週回級点倍割円引玉札組建児入車";
 /// Counters of more than one char.
 const LONG_COUNTERS: [&str; 17] = [
     "試合",
@@ -47,7 +50,19 @@ const LONG_COUNTERS: [&str; 17] = [
     "ポイント",
 ];
 /// Words a numeral and its counter make together, with no other form.
-const IDIOMS: [&str; 26] = [
+const IDIOMS: [&str; 38] = [
+    "千代田",
+    "千歳",
+    "八戸",
+    "千曲",
+    "十勝",
+    "二度と",
+    "一回り",
+    "一人ひとり",
+    "八つ当",
+    "五月人形",
+    "一本杉",
+    "一条",
     "一石二鳥",
     "五月雨",
     "十分",
@@ -85,15 +100,30 @@ fn is_digit(c: char) -> bool {
 }
 
 /// Whether a counter starts `rest` (the text right after a number).
+///
+/// What follows the counter matters too: a kanji there continues the word,
+/// and only the ones in [`SUFFIXES`] continue a count (一年後, 二回目, 三日間);
+/// the next number (九月二日) too; any other makes a name (千代田, 六本木,
+/// 四日市).
 fn counted(rest: &[char]) -> bool {
     let Some(&first) = rest.first() else {
         return false;
     };
-    if COUNTERS.contains(first) {
-        return true;
-    }
-    let rest: String = rest.iter().take(5).collect();
-    LONG_COUNTERS.iter().any(|c| rest.starts_with(c))
+    let len = if COUNTERS.contains(first) {
+        1
+    } else {
+        let head: String = rest.iter().take(5).collect();
+        match LONG_COUNTERS.iter().find(|c| head.starts_with(*c)) {
+            Some(c) => c.chars().count(),
+            None => return false,
+        }
+    };
+    rest.get(len)
+        .is_none_or(|&c| !is_kanji(c) || SUFFIXES.contains(c) || is_kanji_numeral(c))
+}
+
+fn is_kanji(c: char) -> bool {
+    ('\u{3400}'..='\u{9fff}').contains(&c) || c == '々'
 }
 
 /// The value of one section below 万 (`二千三百四十三` → 2343), `None` when
@@ -233,31 +263,46 @@ fn swap(chars: &[char], from_kanji: bool) -> Option<String> {
         let run = &chars[i..end];
         let rest = &chars[end..];
         let before = i.checked_sub(1).map(|j| chars[j]);
+        // part of a longer figure (2,343, 10、000, 1~2ヶ月, 10:30) or a cut
+        // one (000万円): no kanji form to swap in
+        const FIGURE: &str = ",.:/-，．：／－、。・~〜～";
         if !from_kanji
-            && (before.is_some_and(|c| ",.:/-，．：／－".contains(c))
-                || rest.first().is_some_and(|&c| ",.:/-，．：／－".contains(c)))
+            && (before.is_some_and(|c| FIGURE.contains(c))
+                || rest.first().is_some_and(|&c| FIGURE.contains(c))
+                || (run.len() > 1 && matches!(run[0], '0' | '０')))
         {
             return None;
         }
         let idiom = from_kanji && {
-            let from_here: String = chars[i..].iter().take(5).collect();
+            let from_here: String = chars[i..].iter().take(6).collect();
             IDIOMS.iter().any(|w| from_here.starts_with(w))
+                // 一番 before kana is "most" (一番安い, 一番だ); before a kanji
+                // that counts (一番目, 一番線) it is a number
+                || (from_here.starts_with("一番")
+                    && chars.get(i + 2).is_none_or(|&c| !is_kanji(c)))
         };
+        // 416千円, 5千円: the kanji is a unit of the digits before it
+        let beside_digits = from_kanji
+            && (before.is_some_and(is_digit) || rest.first().is_some_and(|&c| is_digit(c)));
+        // 100% reads as 百% nowhere
+        let percent = !from_kanji && rest.first().is_some_and(|&c| c == '%' || c == '％');
         // 統一, 同一, 唯一: a lone 一 after these is part of the word (小学六年生,
         // 弘安三年, 防音一級 are numbers)
         let in_word = from_kanji
             && run == ['一']
-            && before.is_some_and(|c| "統同唯単均画万逐随純専択帰合斉".contains(c));
+            && before.is_some_and(|c| "統同唯単均画万逐随純専択帰合斉精".contains(c));
         let whole = i == 0 && end == n;
         // 第 makes any number an ordinal (第三ターミナル)
         let ordinal = before == Some('第');
-        let rewritten = if idiom || in_word || !(counted(rest) || whole || ordinal) {
-            None
-        } else if from_kanji {
-            kanji_to_digits(run)
-        } else {
-            digits_to_kanji(run, rest.first() == Some(&'年'))
-        };
+        let rewritten =
+            if idiom || in_word || beside_digits || percent || !(counted(rest) || whole || ordinal)
+            {
+                None
+            } else if from_kanji {
+                kanji_to_digits(run)
+            } else {
+                digits_to_kanji(run, rest.first() == Some(&'年'))
+            };
         match rewritten {
             Some(r) => {
                 out.push_str(&r);
@@ -344,6 +389,32 @@ mod tests {
         ] {
             assert_eq!(other(t), None, "{t}");
         }
+        // names whose counter a kanji goes on from, and the ones kana follow
+        for t in [
+            "千代田区",
+            "六本木ヒルズ",
+            "四日市市",
+            "十日町市",
+            "八戸市",
+            "一本杉が",
+            "千歳で",
+            "二度と",
+            "精一杯",
+            "一番安い",
+            "一番だ",
+            "八つ当たり",
+            "一人ひとり",
+        ] {
+            assert_eq!(other(t), None, "{t}");
+        }
+        // a kanji unit of the digits before it
+        assert_eq!(other("416千円"), None);
+        assert_eq!(other("5千円)"), None);
+        // a counted number goes on with the kanji of a count
+        assert_eq!(other("一年後").as_deref(), Some("1年後"));
+        assert_eq!(other("一番目").as_deref(), Some("1番目"));
+        assert_eq!(other("三日間").as_deref(), Some("3日間"));
+        assert_eq!(other("十周年").as_deref(), Some("10周年"));
         // a malformed run is left as it is
         assert_eq!(other("十十回"), None);
     }
@@ -363,5 +434,8 @@ mod tests {
         // part of a longer figure: no kanji form
         assert_eq!(other("10:30"), None);
         assert_eq!(other("16兆2,343億円"), None);
+        assert_eq!(other("10、000枚"), None);
+        assert_eq!(other("1~2ヶ月"), None);
+        assert_eq!(other("000万円)"), None);
     }
 }

@@ -328,3 +328,31 @@ fn the_models_numbers_are_offered_the_other_way_right_behind_it() {
     let list = space_list("3tu", "3ツ", "3つ");
     assert!(!list.iter().any(|(t, _)| t == "三つ"), "{list:?}");
 }
+
+#[test]
+fn the_picked_numeral_form_leads_the_same_reading_next_time() {
+    let mut engine = InputMethodEngine::new();
+    engine.learning = Some(karukan_engine::LearningCache::new(
+        karukan_engine::LearningConfig::default(),
+    ));
+    seed_model_cache(&mut engine, "ミッツ", "", &["三つ"]);
+    let head = |engine: &mut InputMethodEngine| {
+        type_string(engine, "mittu");
+        engine.process_key(&press_key(Keysym::SPACE));
+        engine.candidates().expect("conversion").candidates()[0]
+            .text
+            .clone()
+    };
+    assert_eq!(head(&mut engine), "三つ");
+    engine.process_key(&press_key(Keysym::SPACE)); // 3つ
+    let result = engine.process_key(&press_key(Keysym::RETURN));
+    assert!(
+        result
+            .actions
+            .iter()
+            .any(|a| matches!(a, EngineAction::Commit(t) if t == "3つ")),
+        "{:?}",
+        result.actions
+    );
+    assert_eq!(head(&mut engine), "3つ");
+}
