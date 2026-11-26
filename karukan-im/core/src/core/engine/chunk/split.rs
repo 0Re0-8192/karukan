@@ -143,6 +143,11 @@ fn capped_cut(chars: &[char], cap: usize) -> usize {
         .unwrap_or(cap)
 }
 
+/// The shortest chunk a cut chosen at the cap may leave: a third of it.
+pub(super) fn min_cut(cap: usize) -> usize {
+    (cap / 3).max(1)
+}
+
 /// Where a chunk that runs over the length cap ends: `chars` from the
 /// chunk's start, `starts` the places the conversion of its first `cap`
 /// chars begins a word at (a converted run after kana it left as they were,
@@ -151,7 +156,7 @@ fn capped_cut(chars: &[char], cap: usize) -> usize {
 /// (それが単なる|地 + ょうき keeps ちょうき together); without one, the cap,
 /// stepped back off a char no word starts with ([`capped_cut`]).
 pub(super) fn choose_cut(chars: &[char], cap: usize, starts: &[usize]) -> usize {
-    let min = (cap / 3).max(1);
+    let min = min_cut(cap);
     starts
         .iter()
         .copied()

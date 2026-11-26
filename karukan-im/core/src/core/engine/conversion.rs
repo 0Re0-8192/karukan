@@ -900,6 +900,7 @@ impl InputMethodEngine {
             self.chunks.clear();
             self.chunk_breaks.clear();
             self.auto_breaks.clear();
+            self.cut_hints.clear();
         }
         self.set_composing_state();
         self.process_key_composing(key)

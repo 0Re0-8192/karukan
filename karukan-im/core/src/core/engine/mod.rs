@@ -191,6 +191,10 @@ pub struct InputMethodEngine {
     /// so a later answer of the model never moves it. Shifted and cleared
     /// with the manual breaks, but no wall: the beam span crosses them.
     auto_breaks: Vec<usize>,
+    /// Kept cuts an edit left of them has moved (`edit_with_chunk_breaks`):
+    /// taken again by the next `place_cuts` where they still end a chunk
+    /// that runs over, dropped otherwise.
+    cut_hints: Vec<usize>,
     /// ASCII keystrokes typed into the current composition, kept so
     /// F9/F10 can turn them back into (full/half-width) alphanumerics.
     raw_keys: String,
@@ -248,6 +252,7 @@ impl InputMethodEngine {
             chunks: Vec::new(),
             chunk_breaks: Vec::new(),
             auto_breaks: Vec::new(),
+            cut_hints: Vec::new(),
             raw_keys: String::new(),
             english_live: None,
             fkey_cycle: None,
@@ -359,6 +364,7 @@ impl InputMethodEngine {
         self.chunks.clear();
         self.chunk_breaks.clear();
         self.auto_breaks.clear();
+        self.cut_hints.clear();
         self.raw_keys.clear();
         self.english_live = None;
         self.baked = Baked::default();

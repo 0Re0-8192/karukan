@@ -182,6 +182,17 @@ impl InputMethodEngine {
             for (reading, capped) in groups {
                 let len = reading.chars().count();
                 if capped && at + len > settled && at + cap < chars.len() {
+                    // a cut kept before an edit that still ends this chunk
+                    let min = split::min_cut(cap);
+                    if let Some(&hint) = self
+                        .cut_hints
+                        .iter()
+                        .rev()
+                        .find(|&&h| h >= at + min && h <= at + cap && split::can_open(chars, h))
+                    {
+                        cut = Some(hint);
+                        break;
+                    }
                     let window: String = chars[at..at + cap].iter().collect();
                     let converted = self.convert_new_chunk(window.clone(), base_ctx, &combined);
                     let starts = super::align::word_starts(&window, &converted.converted);
@@ -203,6 +214,8 @@ impl InputMethodEngine {
             self.auto_breaks.sort_unstable();
             self.auto_breaks.dedup();
         }
+        // a hint not taken this time ends no chunk any more
+        self.cut_hints.clear();
     }
 
     /// Top-1 conversion of `chars` on the same chunk grid live conversion
@@ -298,7 +311,8 @@ impl InputMethodEngine {
     /// the right move by the reading-length delta. Boundaries that fall off
     /// the reading are dropped.
     pub(super) fn edit_with_chunk_breaks<R>(&mut self, edit: impl FnOnce(&mut Self) -> R) -> R {
-        if self.chunk_breaks.is_empty() && self.auto_breaks.is_empty() {
+        if self.chunk_breaks.is_empty() && self.auto_breaks.is_empty() && self.cut_hints.is_empty()
+        {
             return edit(self);
         }
         let old_len = self.input_buf.reading().chars().count();
@@ -306,24 +320,39 @@ impl InputMethodEngine {
         let out = edit(self);
         let new_len = self.input_buf.reading().chars().count();
         let pos = old_pos.min(self.input_buf.reading_cursor());
-        for b in &mut self.chunk_breaks {
-            if *b <= pos {
-                continue;
-            }
-            *b = if new_len >= old_len {
-                *b + (new_len - old_len)
+        let shift = |b: usize| {
+            if b <= pos {
+                b
+            } else if new_len >= old_len {
+                b + (new_len - old_len)
             } else {
                 // A deletion can pull a boundary past the edit point; it
                 // stops there rather than moving left of it.
                 b.saturating_sub(old_len - new_len).max(pos)
-            };
+            }
+        };
+        for b in &mut self.chunk_breaks {
+            *b = shift(*b);
         }
         self.chunk_breaks.retain(|&b| b > 0 && b <= new_len);
         self.chunk_breaks.dedup();
-        // A kept cut right of the edit was chosen for text that is no longer
-        // there: it goes, and the cut is chosen again for what is (the chunks
-        // there reconvert anyway). Typing at the end keeps every one.
-        self.auto_breaks.retain(|&b| b <= pos && b <= new_len);
+        // A kept cut right of the edit was chosen for text that has changed
+        // in front of it: it moves with the text and becomes a hint, which
+        // `place_cuts` takes again where it still ends a chunk that runs over
+        // (the word after it is the same), so an edit converts no window
+        // but the one it overflows.
+        let (kept, right): (Vec<usize>, Vec<usize>) =
+            self.auto_breaks.iter().partition(|&&b| b <= pos);
+        self.auto_breaks = kept;
+        let hints = std::mem::take(&mut self.cut_hints);
+        self.cut_hints = right
+            .into_iter()
+            .chain(hints)
+            .map(shift)
+            .filter(|&b| b > 0 && b <= new_len)
+            .collect();
+        self.cut_hints.sort_unstable();
+        self.cut_hints.dedup();
         out
     }
 

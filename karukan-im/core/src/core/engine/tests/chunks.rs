@@ -301,12 +301,13 @@ fn test_delete_first_chunk_reconverts_survivor_with_new_lctx() {
 }
 
 #[test]
-fn test_middle_delete_repartitions_and_keeps_leading_cache_hit() {
-    // The chunking is a pure function of the current text: after a middle
-    // delete, "あいえおか" partitions fresh as ["あい", "えお", "か"] (no
-    // path-dependent ["あい", "え", "おか"]). The leading chunk — unchanged
-    // reading and lctx — stays a cache hit; everything at and after the edit
-    // is reconverted.
+fn test_middle_delete_keeps_the_cut_before_the_same_word_and_the_leading_cache_hit() {
+    // Where the cap ended a chunk is kept, so after a middle delete the cut
+    // stays before the same char (お) instead of moving with a fresh
+    // partition: its chunk is still no longer than the cap, and choosing it
+    // again would cost a model call on every keystroke of an edit. The
+    // leading chunk — unchanged reading and lctx — stays a cache hit;
+    // everything at and after the edit is reconverted.
     let mut engine = make_chunk_engine(2);
     seed_model_cache(&mut engine, "アイ", "", &["S0"]);
     type_aiueoka(&mut engine); // "あいうえおか" → ["あい", "うえ", "おか"]
@@ -322,7 +323,7 @@ fn test_middle_delete_repartitions_and_keeps_leading_cache_hit() {
 
     assert_eq!(engine.input_buf.reading(), "あいえおか");
     let readings: Vec<&str> = engine.chunks.iter().map(|s| s.reading.as_str()).collect();
-    assert_eq!(readings, vec!["あい", "えお", "か"]);
+    assert_eq!(readings, vec!["あい", "え", "おか"]);
     // The untouched leading chunk is still served from cache.
     assert_eq!(engine.chunks[0].converted, "S0");
 }
@@ -571,4 +572,23 @@ fn test_a_kept_cut_is_no_wall_for_the_beam_span() {
     assert_eq!(chunk_readings(&engine), vec!["かんに", "ひってき"]);
     let chars: Vec<char> = engine.input_buf.reading().chars().collect();
     assert_eq!(engine.beam_span_start(&chars), 0);
+}
+
+#[test]
+fn test_an_edit_keeps_the_cuts_after_it_before_the_same_words() {
+    // cuts chosen by the model: かんに|ひってき|…
+    let mut engine = make_chunk_engine(6);
+    seed_model_cache(&mut engine, "カンニヒッテ", "", &["艦に引って"]);
+    type_keys(&mut engine, "kannnihittekisuru");
+    assert_eq!(chunk_readings(&engine), vec!["かんに", "ひってきする"]);
+    // a char typed into the first chunk: the cut stays before ひ, with no
+    // window converted for it (the window's answer would now put it
+    // elsewhere)
+    seed_model_cache(&mut engine, "カンアニヒッ", "", &["かんあにひっ"]);
+    engine.process_key(&press_key(Keysym::HOME));
+    engine.process_key(&press_key(Keysym::RIGHT));
+    engine.process_key(&press_key(Keysym::RIGHT));
+    engine.process_key(&press('a'));
+    assert_eq!(engine.input_buf.reading(), "かんあにひってきする");
+    assert_eq!(chunk_readings(&engine), vec!["かんあに", "ひってきする"]);
 }
