@@ -104,10 +104,11 @@ impl InputBuffer {
         self.evaluate_active_run(romaji);
     }
 
-    /// A digit typed straight after `digit` + `。` (the `.` key settled as a
-    /// sentence mark) turns that mark into the decimal point it is in `1.5`,
-    /// at the width of the digit before it. Nothing else changes; false when
-    /// the caret, the mark or the digit before it do not fit.
+    /// A digit typed straight after `digit` + `。` `、` `ー` or `・` (the `.`
+    /// `,` `-` `/` keys settled as kana input makes them) turns that mark into
+    /// what it is between digits — `1.5`, `20,000`, `03-1234`, `2026/11` —
+    /// at the width of the digit before it. Nothing else changes; false when the caret, the mark
+    /// or the digit before it do not fit.
     pub fn decimal_point_before_digit(&mut self, digit: char) -> bool {
         if !digit.is_ascii_digit() || self.cursor != self.elements.len() || self.cursor < 2 {
             return false;
@@ -119,10 +120,41 @@ impl InputBuffer {
             return false;
         };
         let half = num.is_ascii_digit();
-        if !matches!(mark, '。' | '．' | '.') || !(half || ('０'..='９').contains(&num)) {
+        if !(half || ('０'..='９').contains(&num)) {
             return false;
         }
-        self.elements[self.cursor - 1] = Element::Converted(if half { '.' } else { '．' });
+        let point = match mark {
+            '。' | '．' | '.' => {
+                if half {
+                    '.'
+                } else {
+                    '．'
+                }
+            }
+            '、' | '，' | ',' => {
+                if half {
+                    ','
+                } else {
+                    '，'
+                }
+            }
+            'ー' | '－' | '-' => {
+                if half {
+                    '-'
+                } else {
+                    '－'
+                }
+            }
+            '・' | '／' | '/' => {
+                if half {
+                    '/'
+                } else {
+                    '／'
+                }
+            }
+            _ => return false,
+        };
+        self.elements[self.cursor - 1] = Element::Converted(point);
         true
     }
 

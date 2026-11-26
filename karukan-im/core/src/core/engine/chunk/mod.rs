@@ -163,8 +163,9 @@ impl InputMethodEngine {
         combined: &str,
     ) -> ComposingChunk {
         let converted = if reading.chars().any(is_japanese) {
-            let lctx = self.lctx_for(base_ctx, combined);
-            self.convert_chunk(&reading, &lctx)
+            let (lead, core, trail) = split_blanks(&reading);
+            let lctx = self.lctx_for(base_ctx, &format!("{combined}{lead}"));
+            format!("{lead}{}{trail}", self.convert_chunk(core, &lctx))
         } else {
             reading.clone()
         };
@@ -328,5 +329,29 @@ impl InputMethodEngine {
             current,
             current_len
         );
+    }
+}
+
+/// A reading as (blanks before, the rest, blanks after). The blanks at
+/// either end of a chunk are the user's spacing (Shift+Space before an
+/// English word), not something the model reads: it answers without them,
+/// so they are held out of its input and put back around its answer.
+pub(super) fn split_blanks(reading: &str) -> (&str, &str, &str) {
+    let blank = |c: char| c == ' ' || c == '\u{3000}';
+    let start = reading.len() - reading.trim_start_matches(blank).len();
+    let end = reading.trim_end_matches(blank).len().max(start);
+    (&reading[..start], &reading[start..end], &reading[end..])
+}
+
+#[cfg(test)]
+mod blank_tests {
+    use super::split_blanks;
+
+    #[test]
+    fn blanks_at_either_end_are_held_out() {
+        assert_eq!(split_blanks("つうしん "), ("", "つうしん", " "));
+        assert_eq!(split_blanks("\u{3000}きょう"), ("\u{3000}", "きょう", ""));
+        assert_eq!(split_blanks("あ い"), ("", "あ い", ""));
+        assert_eq!(split_blanks("  "), ("  ", "", ""));
     }
 }

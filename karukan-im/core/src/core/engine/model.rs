@@ -374,15 +374,17 @@ impl InputMethodEngine {
         // alongside the light beam and puts it first, so the head costs no
         // extra wall time instead of a serial conversion before the beam.
         let span: String = chars[span_start..].iter().collect();
-        let lctx = self.lctx_for(&base_ctx, &prefix);
+        // blanks at the span's ends stay out of the model, as on the grid
+        let (lead, core, trail) = super::chunk::split_blanks(&span);
+        let lctx = self.lctx_for(&base_ctx, &format!("{prefix}{lead}"));
         // An empty beam means the model produced nothing (unavailable, or a
         // conversion error), which is what "no model suggestion" means to
         // the callers. A beam that returns the reading unchanged is a real
         // answer — words that stay in kana (きゃりーぱみゅぱみゅ) convert to
         // themselves — so it rides like any other candidate.
-        self.run_kana_kanji_conversion(&span, &lctx, num_candidates, Budget::Space)
+        self.run_kana_kanji_conversion(core, &lctx, num_candidates, Budget::Space)
             .into_iter()
-            .map(|tail| format!("{prefix}{tail}"))
+            .map(|tail| format!("{prefix}{lead}{tail}{trail}"))
             .collect()
     }
 

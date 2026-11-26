@@ -280,3 +280,216 @@ fn the_typed_keys_row_reads_in_kana() {
     type_str(&mut engine, "n");
     assert_eq!(engine.typed_kana(), "かいぎn");
 }
+
+#[test]
+fn marks_between_english_words_are_typed_as_they_are() {
+    // the dash and the dot used to stop the English reading altogether
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_str(&mut engine, "energy-bill.pdf");
+    let list = candidates_after_space(&mut engine);
+    assert_eq!(
+        list.first().map(String::as_str),
+        Some("energy-bill.pdf"),
+        "{list:?}"
+    );
+}
+
+#[test]
+fn a_mark_beside_kana_reads_as_kana_input_does() {
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_str(&mut engine, "server]to");
+    let list = candidates_after_space(&mut engine);
+    assert_eq!(
+        list.first().map(String::as_str),
+        Some("server」と"),
+        "{list:?}"
+    );
+}
+
+#[test]
+fn a_word_reading_as_kana_only_through_small_kana_keys_is_english() {
+    // online is おんぃね with `li`, file ふぃぇ, income いんこめ with `co`
+    for (typed, want) in [
+        ("onlinede", "onlineで"),
+        ("filewo", "fileを"),
+        ("incomega", "incomeが"),
+    ] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_str(&mut engine, typed);
+        let list = candidates_after_space(&mut engine);
+        assert_eq!(
+            list.first().map(String::as_str),
+            Some(want),
+            "{typed}: {list:?}"
+        );
+    }
+}
+
+#[test]
+fn a_long_word_whose_kana_is_no_word_is_english() {
+    // せっしおん is no word the dictionaries know
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_str(&mut engine, "sessionwotukau");
+    let list = candidates_after_space(&mut engine);
+    assert_eq!(
+        list.first().map(String::as_str),
+        Some("sessionをつかう"),
+        "{list:?}"
+    );
+}
+
+#[test]
+fn a_typo_in_japanese_romaji_does_not_turn_english() {
+    // letters that are neither kana nor a word stay what kana input made of them
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_str(&mut engine, "arigatpu.");
+    let list = candidates_after_space(&mut engine);
+    assert!(
+        list.iter()
+            .all(|t| t == "arigatpu." || !t.contains("arigat")),
+        "{list:?}"
+    );
+}
+
+#[test]
+fn a_long_vowel_mark_inside_kana_stays_in_the_kana() {
+    // `-` beside kana is the ー of でーた, not a break between words
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_str(&mut engine, "pdfde-tawo");
+    let list = candidates_after_space(&mut engine);
+    assert_eq!(
+        list.first().map(String::as_str),
+        Some("pdfでーたを"),
+        "{list:?}"
+    );
+}
+
+/// Type `s`, a space as Shift+Space (bare Space converts).
+fn type_spaced(engine: &mut InputMethodEngine, s: &str) {
+    for c in s.chars() {
+        if c == ' ' {
+            engine.process_key(&press_shift(' '));
+        } else {
+            engine.process_key(&press(c));
+        }
+    }
+}
+
+#[test]
+fn english_words_with_spaces_between_them() {
+    // a space used to leave the keystrokes out of step with the reading,
+    // and the English reading was dropped altogether
+    for (typed, want) in [
+        ("jacket fa-ko-to", "jacket ふぁーこーと"),
+        ("with the door", "with the door"),
+        ("where you can post", "where you can post"),
+        ("ver 1.48", "ver 1.48"),
+    ] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_spaced(&mut engine, typed);
+        let list = candidates_after_space(&mut engine);
+        assert_eq!(
+            list.first().map(String::as_str),
+            Some(want),
+            "{typed}: {list:?}"
+        );
+    }
+}
+
+#[test]
+fn japanese_typed_with_spaces_stays_kana() {
+    for typed in ["kyou ha ame", "sore ha dame", "kono pc ha"] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_spaced(&mut engine, typed);
+        let list = candidates_after_space(&mut engine);
+        let first = list.first().cloned().unwrap_or_default();
+        assert!(
+            !first.contains("kyou") && !first.contains("dame") && !first.contains("ha"),
+            "{typed}: {list:?}"
+        );
+    }
+}
+
+#[test]
+fn english_letters_inside_japanese_romaji_stay_kana() {
+    // しんしゃで holds `shade`, されたいん `retain`, あぁ `ala`, ねゔぁろ `eva`:
+    // all of them plain Japanese typing
+    for (typed, word) in [
+        ("sinsyadeha", "shade"),
+        ("shinshadeha", "shade"),
+        ("hyoujunkasaretainntafe-su", "retain"),
+        ("aalayappari", "ala"),
+        ("nevaronimodoru", "eva"),
+        ("wasyadearu", "shade"),
+    ] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_str(&mut engine, typed);
+        let list = candidates_after_space(&mut engine);
+        let first = list.first().cloned().unwrap_or_default();
+        assert!(!first.contains(word), "{typed}: {list:?}");
+    }
+}
+
+#[test]
+fn a_word_at_the_head_of_japanese_romaji_stays_kana() {
+    // をまなべる starts with `woman`, でんせつ with `dense`, しゃでん with
+    // `shade`; what follows is the rest of a Japanese word, not a particle
+    for (typed, word) in [
+        ("womanaberu", "woman"),
+        ("womanekuneko", "woman"),
+        ("densetureido", "dense"),
+        ("shadentosita", "shade"),
+    ] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_str(&mut engine, typed);
+        let list = candidates_after_space(&mut engine);
+        let first = list.first().cloned().unwrap_or_default();
+        assert!(!first.contains(word), "{typed}: {list:?}");
+    }
+}
+
+#[test]
+fn plurals_numbers_and_paths_beside_english() {
+    for (typed, want) in [
+        ("relativesha", "relativesは"),
+        ("ver 1.48.83kara", "ver 1.48.83から"),
+        (".orgga", ".orgが"),
+        ("/restaurants/24/", "/restaurants/24/"),
+    ] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_spaced(&mut engine, typed);
+        let list = candidates_after_space(&mut engine);
+        assert_eq!(
+            list.first().map(String::as_str),
+            Some(want),
+            "{typed}: {list:?}"
+        );
+    }
+}
+
+#[test]
+fn a_plural_does_not_take_the_s_of_the_kana_after_it() {
+    // `pack|shudou` (手動), not `packs|hudou`
+    for (typed, want) in [("mod packshudou", "mod packしゅどう")] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_spaced(&mut engine, typed);
+        let list = candidates_after_space(&mut engine);
+        assert!(
+            !list.first().is_some_and(|f| f.contains("packs")),
+            "{typed}: {list:?}"
+        );
+        let _ = want;
+    }
+}

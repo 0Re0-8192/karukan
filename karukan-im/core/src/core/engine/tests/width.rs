@@ -371,3 +371,32 @@ fn model_output_spaces_follow_the_space_setting() {
     let result = engine.process_key(&press_key(Keysym::RETURN));
     assert_eq!(committed(&result).as_deref(), Some("亜　井"));
 }
+
+#[test]
+fn a_comma_between_digits_is_a_separator() {
+    // `,` settles into 、 as it is typed; the digit after it says it was a
+    // thousands separator, as `.` is the decimal point in 1.5
+    let mut engine = engine_on_shipped_defaults();
+    let result = type_keys(&mut engine, "20,000enn");
+    assert_eq!(shown_preedit(&result).as_deref(), Some("20,000えん"));
+    let mut engine = engine_on_shipped_defaults();
+    let result = type_keys(&mut engine, "1.5bai");
+    assert_eq!(shown_preedit(&result).as_deref(), Some("1.5ばい"));
+    // a comma after a digit and before kana is a sentence mark
+    let mut engine = engine_on_shipped_defaults();
+    let result = type_keys(&mut engine, "3,sore");
+    assert_eq!(shown_preedit(&result).as_deref(), Some("3、それ"));
+}
+
+#[test]
+fn dates_and_phone_numbers_keep_their_marks() {
+    for (keys, want) in [
+        ("2026/11/26", "2026/11/26"),
+        ("03-1234-5678", "03-1234-5678"),
+        ("3-tu", "3ーつ"),
+    ] {
+        let mut engine = engine_on_shipped_defaults();
+        let result = type_keys(&mut engine, keys);
+        assert_eq!(shown_preedit(&result).as_deref(), Some(want), "{keys}");
+    }
+}

@@ -53,6 +53,9 @@ pub(super) enum Piece {
     English(String),
     /// Keystrokes that read as kana.
     Kana(String),
+    /// Marks and digits beside kana: what kana input makes of them (`]` 」,
+    /// `.` 。), without the model.
+    Typed(String),
 }
 
 /// Top-level domains that mark `a.b` as a host name (`example.com`).
@@ -104,24 +107,139 @@ pub(super) fn host_names(raw: &str, kana: &impl Fn(&str) -> bool) -> Vec<(usize,
     out
 }
 
+/// Keys no one types kana with: `q`, `c` outside `ch`, and `th` before a,
+/// e, o, u (`the` てぇ; `thi` is the ティ of ぱーてぃー). An English word that
+/// only reads as kana through them (`income` いんこめ, `the`) was typed as
+/// English. (`l`/`x` small kana and `v` are typed in Japanese too — あぁ,
+/// ねゔぁろ —, so they count only where the kana they make cannot be
+/// Japanese: see [`impossible_small_kana`].)
+pub(super) fn unnatural_spelling(word: &str) -> bool {
+    let b = word.as_bytes();
+    b.iter().enumerate().any(|(i, &c)| match c {
+        b'q' => true,
+        b'c' => b.get(i + 1) != Some(&b'h'),
+        b't' => {
+            b.get(i + 1) == Some(&b'h') && matches!(b.get(i + 2), Some(b'a' | b'e' | b'o' | b'u'))
+        }
+        _ => false,
+    })
+}
+
+/// The vowel a kana ends in, for the small vowel that lengthens it (かぁ).
+fn vowel_of(c: char) -> Option<char> {
+    const ROWS: [(&str, char); 5] = [
+        ("あかさたなはまやらわがざだばぱぁゃゎ", 'a'),
+        ("いきしちにひみりぎじぢびぴぃ", 'i'),
+        ("うくすつぬふむゆるぐずづぶぷゔぅゅ", 'u'),
+        ("えけせてねへめれげぜでべぺぇ", 'e'),
+        ("おこそとのほもよろをごぞどぼぽぉょ", 'o'),
+    ];
+    ROWS.iter()
+        .find(|(row, _)| row.contains(c))
+        .map(|&(_, v)| v)
+}
+
+/// Whether `kana` holds a small kana no Japanese word has where it stands:
+/// at the start (ぁちん, `latin`), after ん or another small kana (おんぃね,
+/// `online`; ふぃぇ, `file`), or after a kana it neither lengthens (かぁ)
+/// nor forms a sound with (ふぁ, てぃ, うぇ, きゃ). Typed so, the letters
+/// were English.
+pub(super) fn impossible_small_kana(kana: &str) -> bool {
+    let chars: Vec<char> = kana.chars().collect();
+    chars.iter().enumerate().any(|(i, &c)| {
+        let combos = match c {
+            'ゃ' | 'ゅ' | 'ょ' => "きしちにひみりぎじぢびぴてでふゔ",
+            'ゎ' => "くぐ",
+            'ぁ' => "ふゔつくぐうすず",
+            'ぃ' => "ふゔつくぐうてでとどすずい",
+            'ぅ' => "とどふゔくぐう",
+            'ぇ' => "ふゔつくぐうしじちいきぎひびぴみりにてで",
+            'ぉ' => "ふゔつくぐうとど",
+            _ => return false,
+        };
+        let Some(&p) = i.checked_sub(1).and_then(|j| chars.get(j)) else {
+            return true;
+        };
+        if "んっぁぃぅぇぉゃゅょゎー".contains(p) {
+            return true;
+        }
+        let lengthens =
+            "ぁぃぅぇぉ".contains(c) && vowel_of(p).is_some() && vowel_of(p) == vowel_of(c);
+        !(combos.contains(p) || lengthens)
+    })
+}
+
+/// A listed word, or the plural of one of four letters or more (`relatives`,
+/// `boxes`; `cons` would take the start of こんsちつて for `con`). `after` is
+/// the letters that follow: where they could make a syllable with the `s`
+/// (`pack|shudou` しゅどう, not `packs|hudou`), the plural needs a particle
+/// after it (`relatives|ha`).
+fn listed(w: &str, after: &str) -> bool {
+    let words = words();
+    if words.contains(w) {
+        return true;
+    }
+    let plural = [w.strip_suffix("es"), w.strip_suffix('s')]
+        .into_iter()
+        .flatten()
+        .any(|b| b.len() >= 4 && words.contains(b));
+    let s_starts_syllable = after.starts_with(['a', 'i', 'u', 'e', 'o', 'h', 'y']);
+    plural && (!s_starts_syllable || AFTER_NOUN.iter().any(|p| after.starts_with(p)))
+}
+
+/// What a Japanese sentence goes on with after a noun: a particle, だ/です,
+/// する. An English word reading as kana is only taken for English where
+/// the kana after it starts so (`session|wo`), or where nothing follows: a
+/// listed word at the head of plain romaji (`woman|aberu` をまなべる,
+/// `dense|tu` でんせつ) is followed by the rest of a Japanese word instead.
+const AFTER_NOUN: [&str; 21] = [
+    "wo", "ga", "ni", "de", "ha", "wa", "no", "to", "mo", "he", "ya", "ka", "da", "na", "su",
+    "shi", "si", "sa", "te", "kara", "made",
+];
+
+/// Whether `run[i..end]` is a word standing at the edge of the letters: it
+/// starts them, and what follows it is nothing or the start of [`AFTER_NOUN`].
+fn at_edge(run: &str, i: usize, end: usize) -> bool {
+    i == 0 && (end == run.len() || AFTER_NOUN.iter().any(|p| run[end..].starts_with(p)))
+}
+
+/// Whether a listed word that passes `test` sits anywhere in the letters of
+/// `raw` (lowercase; other keys break the runs). `test` is told whether the
+/// word stands at the edge of its run of letters ([`at_edge`]).
+pub(super) fn contains_word(raw: &str, test: impl Fn(&str, bool) -> bool) -> bool {
+    raw.split(|c: char| !c.is_ascii_alphabetic()).any(|run| {
+        let run = run.to_ascii_lowercase();
+        (0..run.len()).any(|i| {
+            ((i + MIN_WORD)..=run.len()).any(|end| {
+                let w = &run[i..end];
+                listed(w, &run[end..]) && test(w, at_edge(&run, i, end))
+            })
+        })
+    })
+}
+
 /// Best split of `raw` (ASCII letters) into pieces, or `None` when it has no
 /// English word or does not split at all. `kana` says whether a run of
-/// keystrokes is complete kana on its own.
+/// keystrokes is complete kana on its own; `foreign` whether a listed word
+/// that reads as kana is still English (see `InputMethodEngine::is_foreign`;
+/// told whether the word stands at the edge of `raw`, [`at_edge`]), which
+/// lets it win like a product name.
 pub(super) fn split(
     raw: &str,
     kana: impl Fn(&str) -> bool,
     learned: impl Fn(&str) -> bool,
+    foreign: impl Fn(&str, bool) -> bool,
 ) -> Option<Vec<Piece>> {
     if raw.len() < MIN_WORD || !raw.bytes().all(|b| b.is_ascii_alphabetic()) {
         return None;
     }
     let lower = raw.to_ascii_lowercase();
-    // all kana already: nothing to restore
-    if kana(&lower) {
+    // all kana already, and no word in it that is English all the same:
+    // nothing to restore
+    if kana(&lower) && !contains_word(&lower, &foreign) {
         return None;
     }
     let n = raw.len();
-    let words = words();
 
     // Score, compared in order: fewest common words, then the English gain,
     // then the fewest pieces. A common word is only there because the keys
@@ -156,11 +274,17 @@ pub(super) fn split(
             // cubed, so one long word beats several short ones that merely
             // fit (windows, not now+in+dow+sd)
             let len = end - i;
-            let vowel_after = english
-                && end < n
-                && !next.english
-                && matches!(lower.as_bytes()[end], b'a' | b'i' | b'u' | b'e' | b'o');
-            let gain = match (english, vowel_after) {
+            let b = lower.as_bytes();
+            let kana_after = english && end < n && !next.english;
+            let vowel_after = kana_after && matches!(b[end], b'a' | b'i' | b'u' | b'e' | b'o');
+            // likewise a word ending in an `s` that would start the kana's
+            // first syllable (`packs|hudou` for `pack|shudou` しゅどう), unless
+            // a particle follows (`relatives|ha`)
+            let s_borrowed = kana_after
+                && b[end - 1] == b's'
+                && matches!(b[end], b'h' | b'y')
+                && !AFTER_NOUN.iter().any(|p| lower[end..].starts_with(p));
+            let gain = match (english, vowel_after || s_borrowed) {
                 (false, _) => 0,
                 (true, false) => len.pow(3),
                 (true, true) => len.pow(3).saturating_sub(3 * len.pow(2)).max(1),
@@ -178,9 +302,20 @@ pub(super) fn split(
             let run = &lower[i..end];
             let learned = learned(run);
             let named = names().contains(run);
-            if (words.contains(run) || learned) && (!kana(run) || named || learned) {
-                let cost = if named || learned { 0 } else { 1 };
-                consider(end, true, cost, &mut here);
+            if listed(run, &lower[end..]) || learned {
+                let edge = at_edge(&lower, i, end);
+                // the plural of an English word that reads as kana is English
+                // too (`relatives`, though `relative|sha` would also fit)
+                let foreign_word = |w: &str| kana(w) && foreign(w, edge);
+                let free = named
+                    || learned
+                    || foreign_word(run)
+                    || run
+                        .strip_suffix('s')
+                        .is_some_and(|b| b.len() >= 3 && foreign_word(b));
+                if !kana(run) || free {
+                    consider(end, true, if free { 0 } else { 1 }, &mut here);
+                }
             }
         }
         for end in (i + 1)..=n.min(i + MAX_KANA_RUN) {
@@ -239,44 +374,236 @@ impl InputMethodEngine {
         (!k.is_empty() && k.chars().all(|c| !c.is_ascii())).then_some(k)
     }
 
-    /// Pieces for the keystrokes in `raw` (see [`split`]); host names such as
-    /// `example.jp` are carried whole, dots included (a `.` would otherwise
-    /// settle into `。` and cut the word in two).
+    /// Whether `word` (listed, lowercase) is English even though it reads as
+    /// kana: spelled with keys no one types kana with ([`unnatural_spelling`]:
+    /// `income`), reading as kana no Japanese has ([`impossible_small_kana`]:
+    /// `online` おんぃね), or — where it stands at the edge of its run of
+    /// letters (`at_start`, [`at_edge`]) — long and reading as no word the dictionaries know
+    /// (`session` せっしおん, `animation` あにまちおん). A Japanese word typed
+    /// in romaji is one the dictionary has (`karaoke` からおけ); and inside a
+    /// run the letters of Japanese words fall into English ones all the time
+    /// (しんしゃで holds `shade`, されたいんたー `retain`), so there the
+    /// dictionary test is not made.
+    pub(super) fn is_foreign(&self, word: &str, at_start: bool) -> bool {
+        if unnatural_spelling(word) {
+            return true;
+        }
+        let Some(k) = self.kana_of(word) else {
+            return false;
+        };
+        impossible_small_kana(&k)
+            || (at_start
+                && word.len() >= 5
+                && [self.dicts.user.as_ref(), self.dicts.system.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .all(|d| d.exact_match_search(&k).is_none()))
+    }
+
+    /// Whether the keys hold a listed word that is English though it reads
+    /// as kana (see [`Self::is_foreign`]).
+    pub(super) fn has_foreign_word(&self, raw: &str) -> bool {
+        contains_word(raw, |w, at_start| {
+            self.kana_of(w).is_some() && self.is_foreign(w, at_start)
+        })
+    }
+
+    /// Pieces for the keystrokes in `raw` (see [`split`]), or `None` when no
+    /// English word is in them. Host names such as `example.jp` are carried
+    /// whole, dots included. The letters between other keys (marks, digits)
+    /// are split on their own, and those keys then go by what is around
+    /// them: between two English words they are typed as they are
+    /// (`energy-bill.pdf`); beside kana they are part of the kana typing
+    /// (`-` is the ー of でーた, `]` the 」 before と); digits elsewhere stay
+    /// digits, out of the model. Letters that are neither kana nor a word (`pdf`) are English
+    /// where a mark joins them to a word, and spoil the whole otherwise — a
+    /// typo in Japanese romaji must not turn into English.
     fn english_pieces(&self, raw: &str) -> Option<Vec<Piece>> {
+        enum Part {
+            Word(String),
+            /// Kana keys; `true` when they are a whole run of letters on
+            /// their own (`you` in `where you can`)
+            Kana(String, bool),
+            Mark(String),
+            /// Spaces (Shift+Space)
+            Blank(String),
+            /// Digits, with the marks between them (`1.48.83`, `2019/06`)
+            Number(String),
+            Unknown(String),
+        }
+        let is_blank = |c: char| c == ' ' || c == '\u{3000}';
         let kana = |run: &str| self.kana_of(run).is_some();
         let learned = |w: &str| self.corrections.is_known(w);
-        let hosts = host_names(raw, &kana);
-        if hosts.is_empty() {
-            return split(raw, kana, learned);
-        }
-        let mut pieces: Vec<Piece> = Vec::new();
-        let mut at = 0;
-        let push_gap = |gap: &str, pieces: &mut Vec<Piece>| -> Option<()> {
-            if gap.is_empty() {
-                return Some(());
+        let foreign = |w: &str, at_start: bool| self.is_foreign(w, at_start);
+        let mut parts: Vec<Part> = Vec::new();
+        let push_gap = |gap: &str, parts: &mut Vec<Part>| {
+            let mut rest = gap;
+            while let Some(first) = rest.chars().next() {
+                let take = |pred: &dyn Fn(char) -> bool| {
+                    rest.char_indices()
+                        .find(|&(_, c)| !pred(c))
+                        .map_or(rest.len(), |(i, _)| i)
+                };
+                let (n, kind) = if first.is_ascii_alphabetic() {
+                    (take(&|c| c.is_ascii_alphabetic()), 0)
+                } else if is_blank(first) {
+                    (take(&is_blank), 1)
+                } else if first.is_ascii_digit() {
+                    // digits, and a mark only where a digit follows it
+                    let b = rest.as_bytes();
+                    let mut n = 0;
+                    while n < b.len()
+                        && (b[n].is_ascii_digit()
+                            || (b".,:/-".contains(&b[n])
+                                && b.get(n + 1).is_some_and(u8::is_ascii_digit)))
+                    {
+                        n += 1;
+                    }
+                    (n, 3)
+                } else {
+                    (
+                        take(&|c| !c.is_ascii_alphabetic() && !is_blank(c) && !c.is_ascii_digit()),
+                        2,
+                    )
+                };
+                let (tok, tail) = rest.split_at(n);
+                rest = tail;
+                match kind {
+                    1 => parts.push(Part::Blank(tok.to_string())),
+                    2 => parts.push(Part::Mark(tok.to_string())),
+                    3 => parts.push(Part::Number(tok.to_string())),
+                    _ => match split(tok, kana, learned, foreign) {
+                        Some(ps) => parts.extend(ps.into_iter().map(|p| match p {
+                            Piece::English(w) => Part::Word(w),
+                            Piece::Kana(k) | Piece::Typed(k) => Part::Kana(k, false),
+                        })),
+                        None if kana(tok) => parts.push(Part::Kana(tok.to_string(), true)),
+                        None => parts.push(Part::Unknown(tok.to_string())),
+                    },
+                }
             }
-            match split(gap, kana, learned) {
-                Some(ps) => pieces.extend(ps),
-                None if kana(gap) => pieces.push(Piece::Kana(gap.to_string())),
-                None => return None,
-            }
-            Some(())
         };
-        for (s, e) in hosts {
-            push_gap(&raw[at..s], &mut pieces)?;
-            pieces.push(Piece::English(raw[s..e].to_string()));
+        let mut at = 0;
+        for (s, e) in host_names(raw, &kana) {
+            push_gap(&raw[at..s], &mut parts);
+            parts.push(Part::Word(raw[s..e].to_string()));
             at = e;
         }
-        push_gap(&raw[at..], &mut pieces)?;
-        // neighbouring kana runs are one run, as `split` leaves them
-        let mut merged: Vec<Piece> = Vec::new();
-        for p in pieces {
-            match (merged.last_mut(), p) {
-                (Some(Piece::Kana(a)), Piece::Kana(b)) => a.push_str(&b),
-                (_, p) => merged.push(p),
+        push_gap(&raw[at..], &mut parts);
+
+        // Words that read as kana (`you`, `can`) are English among English
+        // words: a listed word standing on its own with a word one space
+        // away (`where you can post`), spreading along the phrase.
+        let is_word = |p: Option<&Part>| matches!(p, Some(Part::Word(_)));
+        loop {
+            let found = (0..parts.len()).find(|&i| {
+                let Part::Kana(run, true) = &parts[i] else {
+                    return false;
+                };
+                let alone = |j: Option<usize>| {
+                    j.and_then(|j| parts.get(j))
+                        .is_none_or(|p| matches!(p, Part::Blank(_) | Part::Mark(_)))
+                };
+                let spaced_word = |j: Option<usize>, k: Option<usize>| {
+                    matches!(j.and_then(|j| parts.get(j)), Some(Part::Blank(_)))
+                        && is_word(k.and_then(|k| parts.get(k)))
+                };
+                listed(&run.to_ascii_lowercase(), "")
+                    && alone(i.checked_sub(1))
+                    && alone(Some(i + 1))
+                    && (spaced_word(i.checked_sub(1), i.checked_sub(2))
+                        || spaced_word(Some(i + 1), Some(i + 2)))
+            });
+            let Some(i) = found else { break };
+            if let Part::Kana(run, _) = &parts[i] {
+                parts[i] = Part::Word(run.clone());
             }
         }
-        Some(merged)
+
+        // Letters that are neither kana nor a word are English beside a word
+        // across a mark (`bill.pdf`) or standing apart after a space (`ver
+        // 1.48`); anywhere else they are a typo in romaji, and the whole is
+        // left to kana input.
+        let word_beside = |parts: &[Part], i: usize, step: isize| -> bool {
+            let mut j = i as isize + step;
+            let mut crossed = false;
+            while j >= 0 && (j as usize) < parts.len() {
+                match &parts[j as usize] {
+                    Part::Mark(_) | Part::Blank(_) | Part::Number(_) => crossed = true,
+                    Part::Word(_) => return crossed,
+                    _ => return false,
+                }
+                j += step;
+            }
+            false
+        };
+        let blank_beside = |parts: &[Part], i: usize| {
+            [i.checked_sub(1), Some(i + 1)]
+                .into_iter()
+                .any(|j| matches!(j.and_then(|j| parts.get(j)), Some(Part::Blank(_))))
+        };
+        let unknown_is_word: Vec<bool> = (0..parts.len())
+            .map(|i| {
+                matches!(parts[i], Part::Unknown(_))
+                    && (word_beside(&parts, i, -1)
+                        || word_beside(&parts, i, 1)
+                        || blank_beside(&parts, i))
+            })
+            .collect();
+        for (i, is_word) in unknown_is_word.into_iter().enumerate() {
+            if let Part::Unknown(w) = &parts[i] {
+                if !is_word {
+                    return None;
+                }
+                parts[i] = Part::Word(w.clone());
+            }
+        }
+        if !parts.iter().any(|p| matches!(p, Part::Word(_))) {
+            return None;
+        }
+        let mut pieces: Vec<Piece> = Vec::new();
+        for i in 0..parts.len() {
+            let prev = i.checked_sub(1).and_then(|j| parts.get(j));
+            let next = parts.get(i + 1);
+            let kana = |p: Option<&Part>| matches!(p, Some(Part::Kana(..)));
+            let piece = match &parts[i] {
+                Part::Word(w) => Piece::English(w.clone()),
+                Part::Kana(k, _) => Piece::Kana(k.clone()),
+                // a space inside an English phrase is part of it; beside
+                // kana it is typed as it is, held out of the model
+                Part::Blank(b) if is_word(prev) && is_word(next) => Piece::English(b.clone()),
+                Part::Blank(b) => Piece::Typed(b.clone()),
+                // digits stay out of the model, as on the chunk grid
+                Part::Number(d) => Piece::Typed(d.clone()),
+                Part::Mark(m) => {
+                    let word_or_number =
+                        |p: Option<&Part>| matches!(p, Some(Part::Word(_) | Part::Number(_)));
+                    let open = |p: Option<&Part>| p.is_none_or(|p| matches!(p, Part::Blank(_)));
+                    // a path or an address: `/restaurants/24/`, `.org`
+                    let path = m.chars().all(|c| "./-_@#:~".contains(c))
+                        && ((word_or_number(prev)
+                            && (word_or_number(next) || (open(next) && m == "/")))
+                            || (open(prev) && is_word(next) && (m == "." || m == "/")));
+                    if path || (is_word(prev) && is_word(next)) {
+                        Piece::English(m.clone())
+                    } else if kana(prev) || kana(next) {
+                        // part of the kana typing beside it: `-` is ー in でーた,
+                        // `]` closes 「」 before と
+                        Piece::Kana(m.clone())
+                    } else {
+                        Piece::Typed(m.clone())
+                    }
+                }
+                Part::Unknown(_) => unreachable!("resolved above"),
+            };
+            // neighbouring runs of one kind are one run, as `split` leaves them
+            match (pieces.last_mut(), piece) {
+                (Some(Piece::Kana(a)), Piece::Kana(b)) => a.push_str(&b),
+                (Some(Piece::English(a)), Piece::English(b)) => a.push_str(&b),
+                (_, p) => pieces.push(p),
+            }
+        }
+        Some(pieces)
     }
 
     /// English words verbatim; kana runs through the model, each with the
@@ -287,6 +614,9 @@ impl InputMethodEngine {
         for piece in pieces {
             match piece {
                 Piece::English(w) => out.push_str(w),
+                Piece::Typed(t) => out.push_str(&with_decimal_points(
+                    self.converters.romaji.convert_settle(t),
+                )),
                 Piece::Kana(run) => {
                     let reading = self
                         .kana_of(run)
@@ -331,7 +661,7 @@ impl InputMethodEngine {
         {
             return (raw != reading).then_some(raw);
         }
-        if !leftover {
+        if !leftover && !self.has_foreign_word(&raw) {
             return None;
         }
         let pieces = self.english_pieces(&raw)?;
@@ -410,13 +740,27 @@ impl InputMethodEngine {
         }
         let pending = self.input_buf.pending();
         let tail = self.converters.romaji.convert_flush(&pending);
-        if !self.has_romaji_leftover(converted) {
+        // nothing left over that cannot be kana: only a word that is English
+        // all the same (`online`, `session`) or one the user spelled out
+        // before turns the text to English
+        if !self.has_romaji_leftover(converted) && !self.has_foreign_word(&self.raw_keys) {
             return self.learned_word_as_typed(&pending);
         }
         let romaji = &self.converters.romaji;
         if !with_decimal_points(romaji.convert_settle(&self.raw_keys))
             .eq_ignore_ascii_case(&self.input_buf.settled_reading(romaji))
         {
+            return None;
+        }
+        // The model already wrote out an English word the keys spell that
+        // the lists lack (こんsちつて → `constitute`): its answer stands, where
+        // the split could only take the listed `cons` and leave ちつて.
+        let raw_lower = self.raw_keys.to_ascii_lowercase();
+        let model_spelled = converted
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .map(str::to_ascii_lowercase)
+            .any(|w| w.len() >= 5 && raw_lower.contains(&w) && !listed(&w, ""));
+        if model_spelled {
             return None;
         }
         // The caller appends `tail` (the pending keystrokes as typed) after
@@ -440,7 +784,7 @@ impl InputMethodEngine {
                 let shape: String = pieces
                     .iter()
                     .map(|p| match p {
-                        Piece::English(w) => w.as_str(),
+                        Piece::English(w) | Piece::Typed(w) => w.as_str(),
                         Piece::Kana(_) => "\u{3042}",
                     })
                     .chain(std::iter::once(rest))
@@ -496,9 +840,10 @@ fn keep_typed_spelling(run: &str, converted: &str) -> String {
     format!("{typed}{}", &converted[letters..])
 }
 
-/// What the keys read as, with a `.` between digits left a point (`1.5`) —
-/// the romaji rules alone read it as `。`, which the composition no longer
-/// holds once the digit after it has been typed.
+/// What the keys read as, with `.` `,` `-` `/` between digits left as they
+/// are (`1.5`, `20,000`, `03-1234`, `2026/11`) — the romaji rules alone read
+/// them as `。` `、` `ー` `・`, which the composition no longer holds once the
+/// digit after them has been typed.
 pub(super) fn with_decimal_points(reading: String) -> String {
     let chars: Vec<char> = reading.chars().collect();
     chars
@@ -509,7 +854,13 @@ pub(super) fn with_decimal_points(reading: String) -> String {
                 && i + 1 < chars.len()
                 && chars[i - 1].is_ascii_digit()
                 && chars[i + 1].is_ascii_digit();
-            if c == '。' && between { '.' } else { c }
+            match c {
+                '。' if between => '.',
+                '、' if between => ',',
+                'ー' if between => '-',
+                '・' if between => '/',
+                c => c,
+            }
         })
         .collect()
 }
@@ -536,11 +887,11 @@ mod tests {
     }
 
     fn show(raw: &str) -> Option<String> {
-        split(raw, is_kana, |_| false).map(|ps| {
+        split(raw, is_kana, |_| false, |_, _| false).map(|ps| {
             ps.iter()
                 .map(|p| match p {
                     Piece::English(w) => format!("[{w}]"),
-                    Piece::Kana(k) => format!("<{k}>"),
+                    Piece::Kana(k) | Piece::Typed(k) => format!("<{k}>"),
                 })
                 .collect()
         })
@@ -583,11 +934,11 @@ mod tests {
             !run.is_empty()
         };
         let show = |raw: &str| {
-            split(raw, is_kana, |_| false).map(|ps| {
+            split(raw, is_kana, |_| false, |_, _| false).map(|ps| {
                 ps.iter()
                     .map(|p| match p {
                         Piece::English(w) => format!("[{w}]"),
-                        Piece::Kana(k) => format!("<{k}>"),
+                        Piece::Kana(k) | Piece::Typed(k) => format!("<{k}>"),
                     })
                     .collect::<String>()
             })
@@ -617,11 +968,11 @@ mod tests {
             !run.is_empty()
         };
         let show = |raw: &str| {
-            split(raw, is_kana, |_| false).map(|ps| {
+            split(raw, is_kana, |_| false, |_, _| false).map(|ps| {
                 ps.iter()
                     .map(|p| match p {
                         Piece::English(w) => format!("[{w}]"),
-                        Piece::Kana(k) => format!("<{k}>"),
+                        Piece::Kana(k) | Piece::Typed(k) => format!("<{k}>"),
                     })
                     .collect::<String>()
             })
@@ -648,7 +999,7 @@ mod tests {
             }
             !run.is_empty()
         };
-        let pieces = split("returnsuru", is_kana, |_| false).unwrap();
+        let pieces = split("returnsuru", is_kana, |_| false, |_, _| false).unwrap();
         assert_eq!(
             pieces,
             vec![Piece::English("return".into()), Piece::Kana("suru".into())]
@@ -670,5 +1021,69 @@ mod tests {
     #[test]
     fn keeps_typed_case() {
         assert_eq!(show("WindowsDeha").as_deref(), Some("[Windows]<Deha>"));
+    }
+
+    #[test]
+    fn spellings_no_one_types_kana_with() {
+        for w in ["income", "quiz", "the", "though"] {
+            assert!(unnatural_spelling(w), "{w}");
+        }
+        // small kana and ヴ are typed in Japanese too
+        for w in [
+            "konnichiha",
+            "chikara",
+            "tabemasu",
+            "kyou",
+            "aala",
+            "nevaro",
+            "pa-thi-",
+        ] {
+            assert!(!unnatural_spelling(w), "{w}");
+        }
+    }
+
+    #[test]
+    fn small_kana_where_no_japanese_has_them() {
+        for k in ["おんぃね", "ふぃぇ", "ぁちん", "たぃ"] {
+            assert!(impossible_small_kana(k), "{k}");
+        }
+        for k in [
+            "あぁ",
+            "ねぇ",
+            "ふぁいる",
+            "ぱーてぃー",
+            "きゃく",
+            "うぇぶ",
+            "ねゔぁろ",
+            "くゎ",
+        ] {
+            assert!(!impossible_small_kana(k), "{k}");
+        }
+    }
+
+    #[test]
+    fn a_foreign_word_wins_where_it_reads_as_kana() {
+        // `online` is also o|n|li|ne; told it is English all the same, it wins
+        let is_kana = |run: &str| {
+            let table = ["o", "li", "ne", "de", "n"];
+            let mut rest = run;
+            'outer: while !rest.is_empty() {
+                for r in table {
+                    if let Some(t) = rest.strip_prefix(r) {
+                        rest = t;
+                        continue 'outer;
+                    }
+                }
+                return false;
+            }
+            !run.is_empty()
+        };
+        let pieces = split("onlinede", is_kana, |_| false, |w, _| w == "online").unwrap();
+        assert_eq!(
+            pieces,
+            vec![Piece::English("online".into()), Piece::Kana("de".into())]
+        );
+        // and without that it stays kana, as before
+        assert_eq!(split("onlinede", is_kana, |_| false, |_, _| false), None);
     }
 }

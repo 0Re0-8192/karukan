@@ -272,6 +272,9 @@ impl InputMethodEngine {
     /// everyday one, not the exception Shift+Space commits from Empty.
     pub(super) fn input_space(&mut self) -> EngineResult {
         let space = self.space_char();
+        // the keystrokes keep spelling the composition (`jacket ふぁー…`),
+        // which English typed with spaces between the words depends on
+        self.raw_keys.push(space);
         self.edit_with_chunk_breaks(|e| e.input_buf.push_direct(space));
         self.refresh_input_state()
     }

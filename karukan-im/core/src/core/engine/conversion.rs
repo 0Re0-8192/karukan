@@ -440,8 +440,11 @@ impl InputMethodEngine {
             // Leftover romaji in the reading (うぃんどws) means the kana
             // reading failed on its own, and a word the user spelled out
             // before (repo) is the one they mean: the English reading leads.
+            // So is a word that is English though it reads as kana (online,
+            // session): live conversion showed it so.
             let leads = reading.chars().any(|c| c.is_ascii_alphabetic())
-                || self.corrections.is_known(&text.to_ascii_lowercase());
+                || self.corrections.is_known(&text.to_ascii_lowercase())
+                || self.has_foreign_word(&self.raw_keys);
             builder.push_english(
                 leads,
                 AnnotatedCandidate::new(text, CandidateSource::Rewriter)
