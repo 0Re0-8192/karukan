@@ -25,13 +25,11 @@ const SMALL_UNIT: &str = "十百千";
 const BIG_UNIT: &str = "万億兆";
 
 /// Counters a number is counted with (the char right after it).
-const COUNTERS: &str = "年月日時分秒週代世期巻号回度位番人名個つ枚本冊台匹頭羽杯件点歳才倍割階円軒戸社校席曲話章節条項局戦勝敗打球部種品着足段歩弾次版線級石対周箇所%％";
-/// Kanji that go on with a count after its counter (一年後, 二回目, 三日間,
-/// 五年度, 一人当たり, 百円玉). Any other kanji there makes the whole a name.
-const SUFFIXES: &str = "間目生後前世紀類度様代藩位戦大制作号機線地半頃中以程余内外末初毎当弱強超増減連勝敗差着手版次期日時分秒年月週回級点倍割円引玉札組建児入車";
+const COUNTERS: &str = "年月日時分秒週代世期巻号回度位番人名個つ枚本冊台匹頭羽杯件点歳才倍割階円軒戸社校席曲話章節条項局戦勝敗打球部種品着足段歩弾次版線級石対周%％";
 /// Counters of more than one char.
-const LONG_COUNTERS: [&str; 17] = [
+const LONG_COUNTERS: [&str; 18] = [
     "試合",
+    "箇所",
     "ヶ月",
     "か月",
     "カ月",
@@ -49,20 +47,55 @@ const LONG_COUNTERS: [&str; 17] = [
     "ページ",
     "ポイント",
 ];
-/// Words a numeral and its counter make together, with no other form.
-const IDIOMS: [&str; 38] = [
-    "千代田",
-    "千歳",
+/// Words a numeral and its counter make together, with no other form: the
+/// places and names (千代田, 六本木, 四日市, 八戸) and the idioms (十分, 二度と).
+const IDIOMS: [&str; 72] = [
+    "一枚一枚",
+    "千代",
+    "八千代",
+    "六本木",
+    "三本木",
+    "二本松",
+    "一本松",
+    "六本松",
+    "一本杉",
+    "四日市",
+    "五日市",
+    "八日市",
+    "三日市",
+    "十日市",
+    "十日町",
+    "六日町",
+    "七日町",
     "八戸",
+    "二戸",
+    "一戸",
+    "三戸",
+    "五戸",
+    "六戸",
+    "九戸",
+    "二階堂",
+    "九段",
+    "三軒茶屋",
+    "一条",
+    "二条",
+    "三条",
+    "四条",
+    "五条",
+    "七条",
+    "九条",
+    "十条",
+    "千歳",
     "千曲",
     "十勝",
+    "四万十",
+    "五所川原",
+    "一所懸命",
     "二度と",
     "一回り",
     "一人ひとり",
     "八つ当",
     "五月人形",
-    "一本杉",
-    "一条",
     "一石二鳥",
     "五月雨",
     "十分",
@@ -100,30 +133,23 @@ fn is_digit(c: char) -> bool {
 }
 
 /// Whether a counter starts `rest` (the text right after a number).
-///
-/// What follows the counter matters too: a kanji there continues the word,
-/// and only the ones in [`SUFFIXES`] continue a count (一年後, 二回目, 三日間);
-/// the next number (九月二日) too; any other makes a name (千代田, 六本木,
-/// 四日市).
 fn counted(rest: &[char]) -> bool {
     let Some(&first) = rest.first() else {
         return false;
     };
-    let len = if COUNTERS.contains(first) {
-        1
-    } else {
-        let head: String = rest.iter().take(5).collect();
-        match LONG_COUNTERS.iter().find(|c| head.starts_with(*c)) {
-            Some(c) => c.chars().count(),
-            None => return false,
-        }
-    };
-    rest.get(len)
-        .is_none_or(|&c| !is_kanji(c) || SUFFIXES.contains(c) || is_kanji_numeral(c))
+    if COUNTERS.contains(first) {
+        return true;
+    }
+    let head: String = rest.iter().take(5).collect();
+    LONG_COUNTERS.iter().any(|c| head.starts_with(c))
 }
 
-fn is_kanji(c: char) -> bool {
-    ('\u{3400}'..='\u{9fff}').contains(&c) || c == '々'
+fn is_cjk(c: char) -> bool {
+    ('\u{3400}'..='\u{9fff}').contains(&c)
+}
+
+fn is_hiragana(c: char) -> bool {
+    ('\u{3041}'..='\u{309f}').contains(&c)
 }
 
 /// The value of one section below 万 (`二千三百四十三` → 2343), `None` when
@@ -273,13 +299,29 @@ fn swap(chars: &[char], from_kanji: bool) -> Option<String> {
         {
             return None;
         }
-        let idiom = from_kanji && {
-            let from_here: String = chars[i..].iter().take(6).collect();
-            IDIOMS.iter().any(|w| from_here.starts_with(w))
-                // 一番 before kana is "most" (一番安い, 一番だ); before a kanji
-                // that counts (一番目, 一番線) it is a number
-                || (from_here.starts_with("一番")
-                    && chars.get(i + 2).is_none_or(|&c| !is_kanji(c)))
+        // after 第 every one is a number (第一部, 第九条, 第一番)
+        let from_here: String = chars[i..].iter().take(6).collect();
+        if from_kanji
+            && before != Some('第')
+            && let Some(w) = IDIOMS.iter().find(|w| from_here.starts_with(*w))
+        {
+            // the whole of it, or the 一 of 一つ一つ would be rewritten next
+            let len = w.chars().count();
+            out.extend(&chars[i..i + len]);
+            i += len;
+            continue;
+        }
+        let idiom = from_kanji && before != Some('第') && {
+            // 一番 before hiragana is "most" (一番だ, 一番いい); before
+            // anything else (一番目, 一番・遊撃手) it is a number
+            (from_here.starts_with("一番")
+                    && chars.get(i + 2).is_some_and(|&c| is_hiragana(c)))
+                // 一時 before a kanji is "for a while" (一時停止, 一時雇用), but
+                // for an hour's (一時間, 一時半)
+                || (from_here.starts_with("一時")
+                    && chars
+                        .get(i + 2)
+                        .is_some_and(|&c| is_cjk(c) && !"間半頃過".contains(c)))
         };
         // 416千円, 5千円: the kanji is a unit of the digits before it
         let beside_digits = from_kanji
@@ -389,7 +431,7 @@ mod tests {
         ] {
             assert_eq!(other(t), None, "{t}");
         }
-        // names whose counter a kanji goes on from, and the ones kana follow
+        // places, names, idioms
         for t in [
             "千代田区",
             "六本木ヒルズ",
@@ -400,13 +442,33 @@ mod tests {
             "千歳で",
             "二度と",
             "精一杯",
-            "一番安い",
             "一番だ",
             "八つ当たり",
             "一人ひとり",
+            "五所川原",
+            "四万十川",
         ] {
             assert_eq!(other(t), None, "{t}");
         }
+        // the next word may start with a kanji
+        assert_eq!(other("二枚有する").as_deref(), Some("2枚有する"));
+        assert_eq!(
+            other("もう一回行きましょう").as_deref(),
+            Some("もう1回行きましょう")
+        );
+        assert_eq!(
+            other("十一月四日午前七時に").as_deref(),
+            Some("11月4日午前7時に")
+        );
+        assert_eq!(other("一時停止"), None);
+        assert_eq!(other("一時間").as_deref(), Some("1時間"));
+        assert_eq!(other("一枚一枚"), None);
+        assert_eq!(other("一つ一つ"), None);
+        assert_eq!(other("一人一人"), None);
+        // after 第 every one is a number
+        assert_eq!(other("第一部").as_deref(), Some("第1部"));
+        assert_eq!(other("第一番」").as_deref(), Some("第1番」"));
+        assert_eq!(other("「一番・遊撃手").as_deref(), Some("「1番・遊撃手"));
         // a kanji unit of the digits before it
         assert_eq!(other("416千円"), None);
         assert_eq!(other("5千円)"), None);
