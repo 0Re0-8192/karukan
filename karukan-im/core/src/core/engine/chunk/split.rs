@@ -103,9 +103,12 @@ impl Token {
 /// need is counted off the tokens the chunk already holds, so there is no
 /// running tally to keep in step with them.
 fn fits(token: Token, chunk: &[Token], limits: ChunkLimits) -> bool {
-    if chunk.len() >= limits.chars {
-        return false;
-    }
+    chunk.len() < limits.chars && fits_budget(token, chunk, limits)
+}
+
+/// [`fits`] but for the length cap: whether it is the cap alone that keeps
+/// `token` out.
+fn fits_budget(token: Token, chunk: &[Token], limits: ChunkLimits) -> bool {
     let has_japanese = chunk.iter().any(|t| t.is_japanese());
     match token.budget(limits) {
         // Japanese never joins a chunk that is pure passthrough: that chunk
@@ -119,12 +122,64 @@ fn fits(token: Token, chunk: &[Token], limits: ChunkLimits) -> bool {
     }
 }
 
+/// Whether a chunk may start at `chars[p]`: no word starts with a small
+/// kana, ー, ん or っ, nor right after a っ. A cut there leaves both halves
+/// unreadable to the model (ち|ょうき came out 知ょうき).
+pub(super) fn can_open(chars: &[char], p: usize) -> bool {
+    const NO_START: &str = "ぁぃぅぇぉっゃゅょゎゕゖァィゥェォッャュョヮヵヶーんン";
+    p > 0
+        && chars.get(p).is_none_or(|c| !NO_START.contains(*c))
+        && !matches!(chars[p - 1], 'っ' | 'ッ')
+}
+
+/// The length cap at `cap`, stepped back to where a chunk may start
+/// ([`can_open`]), but never below half of it: past that the cut stays at
+/// the cap.
+fn capped_cut(chars: &[char], cap: usize) -> usize {
+    let lo = (cap / 2).max(1);
+    (lo..=cap)
+        .rev()
+        .find(|&p| can_open(chars, p))
+        .unwrap_or(cap)
+}
+
+/// Where a chunk that runs over the length cap ends: `chars` from the
+/// chunk's start, `starts` the places the conversion of its first `cap`
+/// chars begins a word at (a converted run after kana it left as they were,
+/// the text after a mark). The last of them from a third of the cap on wins,
+/// so the word the cap would cut through moves whole into the next chunk
+/// (それが単なる|地 + ょうき keeps ちょうき together); without one, the cap,
+/// stepped back off a char no word starts with ([`capped_cut`]).
+pub(super) fn choose_cut(chars: &[char], cap: usize, starts: &[usize]) -> usize {
+    let min = (cap / 3).max(1);
+    starts
+        .iter()
+        .copied()
+        .filter(|&p| p >= min && p <= cap && can_open(chars, p))
+        .max()
+        .unwrap_or_else(|| capped_cut(chars, cap))
+}
+
 /// Split `chars` into the chunk readings: each token goes into the chunk
 /// being built, or ends it and starts the next one. `breaks` are the manual
 /// boundaries, sorted, so the next one is always at the front of the queue.
 pub(super) fn group_chunks(chars: &[char], limits: ChunkLimits, breaks: &[usize]) -> Vec<String> {
+    group_chunks_capped(chars, limits, breaks)
+        .into_iter()
+        .map(|(reading, _)| reading)
+        .collect()
+}
+
+/// [`group_chunks`], each chunk told whether the length cap ended it — the
+/// ones whose end the engine chooses once and keeps ([`choose_cut`]). A cap
+/// in the middle of Japanese steps back off a char no word starts with.
+pub(super) fn group_chunks_capped(
+    chars: &[char],
+    limits: ChunkLimits,
+    breaks: &[usize],
+) -> Vec<(String, bool)> {
     let mut breaks: VecDeque<usize> = breaks.iter().copied().collect();
-    let mut chunks: Vec<Vec<Token>> = Vec::new();
+    let mut chunks: Vec<(Vec<Token>, bool)> = Vec::new();
     let mut chunk: Vec<Token> = Vec::new();
     for (pos, token) in chars.iter().copied().map(Token::from).enumerate() {
         let at_break = breaks.front() == Some(&pos);
@@ -132,16 +187,28 @@ pub(super) fn group_chunks(chars: &[char], limits: ChunkLimits, breaks: &[usize]
             breaks.pop_front();
         }
         if !chunk.is_empty() && (at_break || !fits(token, &chunk, limits)) {
-            chunks.push(mem::take(&mut chunk));
+            // the cap alone: a digit after a full chunk would open its own
+            // chunk anyway, and an unfired romaji letter is not text yet
+            let capped =
+                !at_break && chunk.len() >= limits.chars && fits_budget(token, &chunk, limits);
+            let mut carry = Vec::new();
+            if capped && token.is_japanese() {
+                let seq: Vec<char> = chunk.iter().map(|t| t.ch()).chain([token.ch()]).collect();
+                let p = capped_cut(&seq, chunk.len());
+                if p < chunk.len() {
+                    carry = chunk.split_off(p);
+                }
+            }
+            chunks.push((mem::replace(&mut chunk, carry), capped));
         }
         chunk.push(token);
     }
     if !chunk.is_empty() {
-        chunks.push(chunk);
+        chunks.push((chunk, false));
     }
     chunks
         .into_iter()
-        .map(|chunk| chunk.into_iter().map(Token::ch).collect())
+        .map(|(chunk, capped)| (chunk.into_iter().map(Token::ch).collect(), capped))
         .collect()
 }
 
@@ -354,5 +421,75 @@ mod group_chunk_tests {
     #[test]
     fn absorbed_symbols_count_against_the_length_cap() {
         assert_eq!(split("あ、いうえ", 3), vec!["あ、い", "うえ"]);
+    }
+
+    #[test]
+    fn the_cap_never_cuts_before_a_char_no_word_starts_with() {
+        // ち|ょ came out 知ょうき: the cut steps back to before ち
+        assert_eq!(split("あいうえおちょう", 6), vec!["あいうえお", "ちょう"]);
+        assert_eq!(split("アイウエオカー", 6), vec!["アイウエオ", "カー"]);
+        // nor right after a っ, nor before one
+        assert_eq!(split("あいうえおっと", 6), vec!["あいうえ", "おっと"]);
+        assert_eq!(split("あいうえおかん", 6), vec!["あいうえお", "かん"]);
+        // but not below half the cap
+        assert_eq!(split("あいょょょょょ", 6), vec!["あいょょょょ", "ょ"]);
+    }
+
+    #[test]
+    fn a_chunk_ended_by_the_cap_says_so() {
+        let chars: Vec<char> = "あいうえお、かき".chars().collect();
+        let limits = ChunkLimits {
+            chars: 3,
+            symbols: SYMBOLS,
+            digits: DIGITS,
+            alphabets: ALPHABETS,
+        };
+        let capped: Vec<bool> = super::group_chunks_capped(&chars, limits, &[3])
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
+        // a break, the cap, the end
+        assert_eq!(capped, vec![false, true, false]);
+        // a digit or a romaji letter after a full chunk opens its own anyway
+        for s in ["あいう1", "あいうk"] {
+            let chars: Vec<char> = s.chars().collect();
+            let capped: Vec<bool> = super::group_chunks_capped(&chars, limits, &[])
+                .into_iter()
+                .map(|(_, c)| c)
+                .collect();
+            assert_eq!(capped, vec![false, false], "{s}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod choose_cut_tests {
+    use super::choose_cut;
+
+    fn cut(s: &str, cap: usize, starts: &[usize]) -> usize {
+        let chars: Vec<char> = s.chars().collect();
+        choose_cut(&chars, cap, starts)
+    }
+
+    #[test]
+    fn the_word_the_cap_cuts_through_moves_whole() {
+        // それが単なる地 for the first 8: 単 starts at 3, 地 at 7
+        assert_eq!(cut("それがたんなるちょうき", 8, &[3, 7]), 7);
+        // 艦に引って for the first 6: the cut goes before ひ, ひってき stays whole
+        assert_eq!(cut("かんにひってき", 6, &[3]), 3);
+        // 通行しても、取り締ま: after the mark and 取 are both at 8
+        assert_eq!(cut("つうこうしても、とりしまり", 12, &[0, 8]), 8);
+    }
+
+    #[test]
+    fn a_word_start_too_early_is_not_taken() {
+        // under a third of the cap: the cap itself
+        assert_eq!(cut("かあいうえおかきくけこ", 9, &[1, 2]), 9);
+    }
+
+    #[test]
+    fn without_a_word_start_the_cap_steps_back() {
+        assert_eq!(cut("それがたんなるちょうき", 8, &[]), 7);
+        assert_eq!(cut("かんにひってき", 6, &[]), 6);
     }
 }

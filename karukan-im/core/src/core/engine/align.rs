@@ -122,9 +122,51 @@ pub(super) fn align(reading: &str, surface: &str) -> Option<Vec<Segment>> {
     Some(out)
 }
 
+/// Reading positions where a word begins in `surface` (the conversion of
+/// `reading`): a converted run right after kana the model left as they were
+/// (が|単なる), and the text after a mark (、|そして). Empty when the two do
+/// not align.
+pub(super) fn word_starts(reading: &str, surface: &str) -> Vec<usize> {
+    let Some(segments) = align(reading, surface) else {
+        return Vec::new();
+    };
+    let mut starts = Vec::new();
+    let mut at = 0;
+    let mut after_kana = false;
+    for s in &segments {
+        let first = s.surface.chars().next();
+        let word = first.is_some_and(in_run);
+        if word && after_kana {
+            starts.push(at);
+        }
+        at += s.reading;
+        if first.is_some_and(|c| !c.is_alphanumeric()) {
+            starts.push(at);
+        }
+        after_kana = !word;
+    }
+    starts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_start_after_kana_and_after_marks() {
+        assert_eq!(
+            word_starts("それがたんなるち", "それが単なる地"),
+            vec![3, 7]
+        );
+        assert_eq!(
+            word_starts("ちゅうごく、かんこく", "中国、韓国"),
+            vec![6, 6]
+        );
+        assert_eq!(word_starts("こーひーをのむ", "コーヒーを飲む"), vec![5]);
+        // nothing converted: only the marks
+        assert_eq!(word_starts("あいう、えお", "あいう、えお"), vec![4]);
+        assert!(word_starts("あめ", "あまい").is_empty());
+    }
 
     fn show(reading: &str, surface: &str) -> Option<String> {
         let segs = align(reading, surface)?;

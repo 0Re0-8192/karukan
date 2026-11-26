@@ -186,6 +186,11 @@ pub struct InputMethodEngine {
     /// Shifted along with edits (`edit_with_chunk_breaks`) and cleared when
     /// the composition ends.
     chunk_breaks: Vec<usize>,
+    /// Where a chunk the length cap ended was cut (reading char positions):
+    /// chosen once, when the chunk first ran over (`place_cuts`), and kept,
+    /// so a later answer of the model never moves it. Shifted and cleared
+    /// with the manual breaks, but no wall: the beam span crosses them.
+    auto_breaks: Vec<usize>,
     /// ASCII keystrokes typed into the current composition, kept so
     /// F9/F10 can turn them back into (full/half-width) alphanumerics.
     raw_keys: String,
@@ -242,6 +247,7 @@ impl InputMethodEngine {
             baked: Baked::default(),
             chunks: Vec::new(),
             chunk_breaks: Vec::new(),
+            auto_breaks: Vec::new(),
             raw_keys: String::new(),
             english_live: None,
             fkey_cycle: None,
@@ -352,6 +358,7 @@ impl InputMethodEngine {
         self.live.shown = false;
         self.chunks.clear();
         self.chunk_breaks.clear();
+        self.auto_breaks.clear();
         self.raw_keys.clear();
         self.english_live = None;
         self.baked = Baked::default();

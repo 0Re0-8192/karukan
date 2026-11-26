@@ -518,3 +518,57 @@ fn test_append_keeps_leading_chunks_cached() {
     assert_eq!(readings, vec!["あい", "うえ", "お"]);
     assert_eq!(engine.chunks[0].converted, "KEEP0");
 }
+
+fn type_keys(engine: &mut InputMethodEngine, keys: &str) {
+    for k in keys.chars() {
+        engine.process_key(&press(k));
+    }
+}
+
+fn chunk_readings(engine: &InputMethodEngine) -> Vec<String> {
+    engine.chunks.iter().map(|c| c.reading.clone()).collect()
+}
+
+#[test]
+fn test_a_full_chunk_ends_at_its_last_word_start() {
+    // The conversion of the full chunk starts a word at 引 (かんに|ひって):
+    // the cap would cut ひって|き, so the chunk ends before ひ instead.
+    let mut engine = make_chunk_engine(6);
+    seed_model_cache(&mut engine, "カンニヒッテ", "", &["艦に引って"]);
+    type_keys(&mut engine, "kannnihittek");
+    // the unfired k is no text yet: nothing is cut
+    assert_eq!(chunk_readings(&engine), vec!["かんにひって"]);
+    engine.process_key(&press('i'));
+    assert_eq!(chunk_readings(&engine), vec!["かんに", "ひってき"]);
+}
+
+#[test]
+fn test_a_kept_cut_does_not_move_with_the_model() {
+    let mut engine = make_chunk_engine(6);
+    seed_model_cache(&mut engine, "カンニヒッテ", "", &["艦に引って"]);
+    type_keys(&mut engine, "kannnihitteki");
+    assert_eq!(chunk_readings(&engine), vec!["かんに", "ひってき"]);
+    // a later answer for the same text (a tie, a rest) leaves the cut alone
+    seed_model_cache(&mut engine, "カンニヒッテ", "", &["かんにひって"]);
+    type_keys(&mut engine, "su");
+    assert_eq!(chunk_readings(&engine), vec!["かんに", "ひってきす"]);
+}
+
+#[test]
+fn test_without_a_word_start_the_cap_steps_off_a_small_kana() {
+    // no model: the cap at ち|ょ steps back to before ち
+    let mut engine = make_chunk_engine(6);
+    type_keys(&mut engine, "aiueotyou");
+    assert_eq!(chunk_readings(&engine), vec!["あいうえお", "ちょう"]);
+}
+
+#[test]
+fn test_a_kept_cut_is_no_wall_for_the_beam_span() {
+    let mut engine = make_chunk_engine(6);
+    engine.config.beam_chars = 30;
+    seed_model_cache(&mut engine, "カンニヒッテ", "", &["艦に引って"]);
+    type_keys(&mut engine, "kannnihitteki");
+    assert_eq!(chunk_readings(&engine), vec!["かんに", "ひってき"]);
+    let chars: Vec<char> = engine.input_buf.reading().chars().collect();
+    assert_eq!(engine.beam_span_start(&chars), 0);
+}

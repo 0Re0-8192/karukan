@@ -36,6 +36,7 @@ impl InputMethodEngine {
         let text: Vec<char> = full_reading.chars().collect();
         let base_ctx = self.truncate_context_for_api();
 
+        self.place_cuts(&text, &base_ctx);
         let chunks = self.convert_chunks(&text, &base_ctx);
         let combined: String = chunks.iter().map(|c| c.converted.as_str()).collect();
 
@@ -128,16 +129,80 @@ impl InputMethodEngine {
     }
 
     /// Split `chars` with the engine's configured rules. The single place
-    /// the settings and the manual breaks meet [`group_chunks`], so a new
-    /// rule reaches every caller at once.
+    /// the settings, the manual breaks and the kept cuts meet
+    /// [`group_chunks`], so a new rule reaches every caller at once.
     fn split_chunks(&self, chars: &[char]) -> Vec<String> {
-        let limits = ChunkLimits {
+        group_chunks(
+            chars,
+            self.chunk_limits(),
+            &self.chunk_boundaries(chars.len()),
+        )
+    }
+
+    fn chunk_limits(&self) -> ChunkLimits {
+        ChunkLimits {
             chars: self.chunk_chars(),
             symbols: self.config.chunk_symbols,
             digits: self.config.chunk_digits,
             alphabets: self.config.chunk_alphabets,
-        };
-        group_chunks(chars, limits, &self.chunk_walls(chars.len()))
+        }
+    }
+
+    /// Every boundary given to the split: the walls and the kept cuts.
+    fn chunk_boundaries(&self, len: usize) -> Vec<usize> {
+        let mut at = self.chunk_walls(len);
+        at.extend(self.auto_breaks.iter().copied().filter(|&b| b < len));
+        at.sort_unstable();
+        at.dedup();
+        at
+    }
+
+    /// Where a chunk first runs over the length cap, choose its end and keep
+    /// it ([`split::choose_cut`]): the last word start in the conversion of
+    /// its first `chunk_chars` chars, so the word the cap would cut through
+    /// goes whole into the next chunk instead of reaching the model in two
+    /// halves (単なる長期 came out 単なる知ょうき, 匹敵 ひってき). That
+    /// conversion is the one the previous keystroke made of the same text
+    /// and left context, so it is a cache hit; it is decided once, so a later
+    /// answer of the model (a tie, a rest, an eviction) never moves the cut
+    /// and reconverts everything after it.
+    fn place_cuts(&mut self, chars: &[char], base_ctx: &str) {
+        let cap = self.chunk_chars();
+        // each round keeps one more cut, so this many always ends it
+        for _ in 0..chars.len() {
+            let groups = split::group_chunks_capped(
+                chars,
+                self.chunk_limits(),
+                &self.chunk_boundaries(chars.len()),
+            );
+            let settled = self.settled_prefix_len(chars.len());
+            let mut combined = String::new();
+            let mut at = 0usize;
+            let mut cut = None;
+            for (reading, capped) in groups {
+                let len = reading.chars().count();
+                if capped && at + len > settled && at + cap < chars.len() {
+                    let window: String = chars[at..at + cap].iter().collect();
+                    let converted = self.convert_new_chunk(window.clone(), base_ctx, &combined);
+                    let starts = super::align::word_starts(&window, &converted.converted);
+                    cut = Some(at + split::choose_cut(&chars[at..], cap, &starts));
+                    break;
+                }
+                let converted = if at + len <= settled {
+                    reading
+                } else {
+                    self.convert_new_chunk(reading, base_ctx, &combined)
+                        .converted
+                };
+                combined.push_str(&converted);
+                at += len;
+            }
+            let Some(cut) = cut else { break };
+            debug!("chunk cut kept at {cut}");
+            self.auto_breaks.push(cut);
+            self.auto_breaks.sort_unstable();
+            self.auto_breaks.dedup();
+        }
     }
 
     /// Top-1 conversion of `chars` on the same chunk grid live conversion
@@ -233,7 +298,7 @@ impl InputMethodEngine {
     /// the right move by the reading-length delta. Boundaries that fall off
     /// the reading are dropped.
     pub(super) fn edit_with_chunk_breaks<R>(&mut self, edit: impl FnOnce(&mut Self) -> R) -> R {
-        if self.chunk_breaks.is_empty() {
+        if self.chunk_breaks.is_empty() && self.auto_breaks.is_empty() {
             return edit(self);
         }
         let old_len = self.input_buf.reading().chars().count();
@@ -255,6 +320,10 @@ impl InputMethodEngine {
         }
         self.chunk_breaks.retain(|&b| b > 0 && b <= new_len);
         self.chunk_breaks.dedup();
+        // A kept cut right of the edit was chosen for text that is no longer
+        // there: it goes, and the cut is chosen again for what is (the chunks
+        // there reconvert anyway). Typing at the end keeps every one.
+        self.auto_breaks.retain(|&b| b <= pos && b <= new_len);
         out
     }
 

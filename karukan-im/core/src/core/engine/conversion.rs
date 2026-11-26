@@ -847,6 +847,7 @@ impl InputMethodEngine {
             self.live.shown = false;
             self.chunks.clear();
             self.chunk_breaks.clear();
+            self.auto_breaks.clear();
         }
         self.set_composing_state();
         self.process_key_composing(key)
