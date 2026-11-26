@@ -493,3 +493,29 @@ fn a_plural_does_not_take_the_s_of_the_kana_after_it() {
         let _ = want;
     }
 }
+
+#[test]
+fn a_listed_word_is_not_cut_short_or_run_on() {
+    // `cons` is no plural of `con` (four letters or more, as for any
+    // plural): `constitute` is taken whole
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_str(&mut engine, "constitutetohikakusuru");
+    let text = engine.live_english("consちつてと比較する");
+    assert!(
+        text.as_deref()
+            .is_some_and(|t| t.starts_with("constituteと")),
+        "{text:?}"
+    );
+
+    // `typega` is the listed `type` run on into が: the split's word wins
+    // over the model's spelling
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_str(&mut engine, "typegakyousaide");
+    let text = engine.live_english("typega共催で");
+    assert!(
+        text.as_deref().is_some_and(|t| t.starts_with("typeが")),
+        "{text:?}"
+    );
+}

@@ -305,14 +305,16 @@ pub(super) fn split(
             if listed(run, &lower[end..]) || learned {
                 let edge = at_edge(&lower, i, end);
                 // the plural of an English word that reads as kana is English
-                // too (`relatives`, though `relative|sha` would also fit)
+                // too (`relatives`, though `relative|sha` would also fit), of
+                // four letters or more as in `listed` (`cons` would take the
+                // start of `constitute` as the plural of `con`)
                 let foreign_word = |w: &str| kana(w) && foreign(w, edge);
                 let free = named
                     || learned
                     || foreign_word(run)
                     || run
                         .strip_suffix('s')
-                        .is_some_and(|b| b.len() >= 3 && foreign_word(b));
+                        .is_some_and(|b| b.len() >= 4 && foreign_word(b));
                 if !kana(run) || free {
                     consider(end, true, if free { 0 } else { 1 }, &mut here);
                 }
@@ -752,17 +754,6 @@ impl InputMethodEngine {
         {
             return None;
         }
-        // The model already wrote out an English word the keys spell that
-        // the lists lack (こんsちつて → `constitute`): its answer stands, where
-        // the split could only take the listed `cons` and leave ちつて.
-        let raw_lower = self.raw_keys.to_ascii_lowercase();
-        let model_spelled = converted
-            .split(|c: char| !c.is_ascii_alphabetic())
-            .map(str::to_ascii_lowercase)
-            .any(|w| w.len() >= 5 && raw_lower.contains(&w) && !listed(&w, ""));
-        if model_spelled {
-            return None;
-        }
         // The caller appends `tail` (the pending keystrokes as typed) after
         // this text, so the mixed text must end with it. A partial last
         // syllable (`windowsd`) is carried over verbatim.
@@ -793,6 +784,38 @@ impl InputMethodEngine {
                     .ends_with(tail.as_str())
                     .then(|| (pieces, rest.to_string()))
             })?;
+        // The model already wrote out an English word the keys spell that
+        // the lists lack, longer than any word the split found (こんsちつて →
+        // `constitute`, where the split could only take the listed `cons`):
+        // its answer stands. A shorter one (`Inves` for `investigation`) is
+        // the model breaking off, and the split's word wins, and so does a
+        // listed word the model ran on into its particle (`typega` for
+        // `type|が`).
+        let raw_lower = self.raw_keys.to_ascii_lowercase();
+        let longest = pieces
+            .iter()
+            .filter_map(|p| match p {
+                Piece::English(w) => Some(w.len()),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        let model_spelled = converted
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .map(str::to_ascii_lowercase)
+            .any(|w| {
+                w.len() >= 5
+                    && w.len() > longest
+                    && raw_lower.contains(&w)
+                    && !listed(&w, "")
+                    && !AFTER_NOUN.iter().any(|p| {
+                        w.strip_suffix(p)
+                            .is_some_and(|word| word.len() >= 2 && listed(word, p))
+                    })
+            });
+        if model_spelled {
+            return None;
+        }
         let text = format!("{}{}", self.assemble_pieces(&pieces), rest);
         text.strip_suffix(tail.as_str()).map(str::to_string)
     }
