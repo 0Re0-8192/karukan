@@ -16,7 +16,8 @@ pub use learning::{LearningCache, LearningConfig};
 pub use rewriter::{
     AlphabetRewriter, DateConfig, DatePhrase, DateRewriter, EmojiRewriter,
     HalfWidthKatakanaRewriter, RewriteOutput, Rewriter, RewriterChain, SingleKanjiRewriter,
-    SymbolRewriter, description as symbol_description, single_kanji_description,
+    SymbolRewriter, description as symbol_description, other_numeral_form,
+    single_kanji_description,
 };
 pub use romaji::{
     BracketStyle, ChainTable, Converted, PunctuationStyle, RomajiConverter, SlashStyle, SymbolStyle,

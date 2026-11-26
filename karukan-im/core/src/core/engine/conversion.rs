@@ -98,24 +98,40 @@ impl CandidateBuilder {
     }
 
     /// Insert right behind the first model answer (or at the end when the
-    /// model gave none), skipping duplicates.
+    /// model gave none), skipping duplicates; ahead of everything but the
+    /// learning candidates when it `leads`.
     fn push_english(&mut self, leads: bool, ac: AnnotatedCandidate) {
-        if !self.seen.insert(ac.text.clone()) {
-            return;
+        if !leads {
+            return self.push_behind_model(ac);
         }
-        let at = if leads {
-            // behind the learning candidates, ahead of everything else
-            self.candidates
+        if self.seen.insert(ac.text.clone()) {
+            let at = self
+                .candidates
                 .iter()
                 .position(|c| c.source != CandidateSource::Learning)
-                .unwrap_or(self.candidates.len())
-        } else {
-            self.candidates
-                .iter()
-                .position(|c| c.source == CandidateSource::Model)
-                .map_or(self.candidates.len(), |i| i + 1)
-        };
-        self.candidates.insert(at, ac);
+                .unwrap_or(self.candidates.len());
+            self.candidates.insert(at, ac);
+        }
+    }
+
+    /// Insert right behind the first model answer (or at the end when the
+    /// model gave none). The same text further down (the beam's ninth
+    /// answer) moves up and takes this one's annotation; one ahead of it
+    /// stays where it is.
+    fn push_behind_model(&mut self, ac: AnnotatedCandidate) {
+        let at = self
+            .candidates
+            .iter()
+            .position(|c| c.source == CandidateSource::Model)
+            .map_or(self.candidates.len(), |i| i + 1);
+        if self.seen.insert(ac.text.clone()) {
+            self.candidates.insert(at, ac);
+        } else if let Some(i) = self.candidates.iter().position(|c| c.text == ac.text)
+            && i > at
+        {
+            self.candidates.remove(i);
+            self.candidates.insert(at, ac);
+        }
     }
 
     /// Put a candidate at `at` at the latest (or at the end of a shorter
@@ -186,6 +202,17 @@ impl InputMethodEngine {
             && prev_suggest_text != reading
             && !seen.contains(prev_suggest_text.as_str())
         {
+            // the head is then this text, so its numbers the other way go
+            // right behind it, not behind the model's own first answer
+            // (a learned twin keeps its place and stays deletable)
+            if let Some(variant) = self.numeral_variant(&prev_suggest_text, &reading)
+                && !candidates
+                    .iter()
+                    .any(|c| c.text == variant.text && c.source == CandidateSource::Learning)
+            {
+                candidates.retain(|c| c.text != variant.text);
+                candidates.insert(0, variant);
+            }
             candidates.insert(
                 0,
                 AnnotatedCandidate::new(prev_suggest_text, CandidateSource::Model),
@@ -434,6 +461,16 @@ impl InputMethodEngine {
                 builder.push(AnnotatedCandidate::new(text, CandidateSource::Model));
             }
         }
+        // The other way to write the numbers of the model's answer, right
+        // behind it ([`Self::numeral_variant`]).
+        if let Some(variant) = builder
+            .candidates
+            .iter()
+            .find(|c| c.source == CandidateSource::Model)
+            .and_then(|head| self.numeral_variant(&head.text, reading))
+        {
+            builder.push_behind_model(variant);
+        }
         // English words typed as plain romaji (`windowsdeha` →
         // `windowsでは`) ride right behind the model's first answer.
         if let Some(text) = self.english_mix_candidate(reading) {
@@ -522,6 +559,21 @@ impl InputMethodEngine {
         }
 
         builder.into_candidates()
+    }
+
+    /// The numbers of `head` (a model answer for `reading`) written the other
+    /// way (三つ → 3つ, 2回目 → 二回目): a reading spells a number out and
+    /// says nothing about which of the two is meant. Digits the user typed
+    /// are what they chose, and stay digits. Settled like the model text it
+    /// comes from.
+    pub(super) fn numeral_variant(&self, head: &str, reading: &str) -> Option<AnnotatedCandidate> {
+        let digits_typed = reading.chars().any(karukan_engine::kana::is_digit);
+        let (text, description) =
+            karukan_engine::other_numeral_form(&self.settle_text(head), digits_typed)?;
+        Some(
+            AnnotatedCandidate::new(self.settle_text(&text), CandidateSource::Rewriter)
+                .with_description(Some(description.to_string())),
+        )
     }
 
     /// Look up learning cache candidates for a reading (exact + prefix match, max 3).
@@ -1154,5 +1206,38 @@ impl InputMethodEngine {
             .with_action(EngineAction::UpdatePreedit(preedit))
             .with_action(EngineAction::ShowCandidates(candidates))
             .with_action(EngineAction::UpdateAuxText(aux))
+    }
+}
+
+#[cfg(test)]
+mod builder_tests {
+    use super::*;
+
+    #[test]
+    fn a_candidate_behind_the_model_moves_its_twin_up() {
+        let mut b = CandidateBuilder::new();
+        for t in ["三つ", "みっつ", "3つ"] {
+            b.push(AnnotatedCandidate::new(
+                t.to_string(),
+                CandidateSource::Model,
+            ));
+        }
+        b.push_behind_model(
+            AnnotatedCandidate::new("3つ".to_string(), CandidateSource::Rewriter)
+                .with_description(Some("数字".to_string())),
+        );
+        let got: Vec<(&str, CandidateSource)> = b
+            .candidates
+            .iter()
+            .map(|c| (c.text.as_str(), c.source))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("三つ", CandidateSource::Model),
+                ("3つ", CandidateSource::Rewriter),
+                ("みっつ", CandidateSource::Model)
+            ]
+        );
     }
 }

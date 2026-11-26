@@ -24,6 +24,7 @@ mod date;
 mod emoji;
 mod half_katakana;
 mod number;
+mod numeral_form;
 mod single_kanji;
 mod symbol;
 
@@ -32,6 +33,7 @@ pub use date::{DateConfig, DatePhrase, DateRewriter};
 pub use emoji::EmojiRewriter;
 pub use half_katakana::HalfWidthKatakanaRewriter;
 pub use number::NumberRewriter;
+pub use numeral_form::other_numeral_form;
 pub use single_kanji::{SingleKanjiRewriter, description as single_kanji_description};
 pub use symbol::{SymbolRewriter, description};
 

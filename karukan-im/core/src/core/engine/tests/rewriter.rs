@@ -303,3 +303,28 @@ fn typing_a_then_space_emits_half_width_katakana() {
     assert!(result.consumed);
     assert_contains(&conversion_state_texts(&engine), "ｱ");
 }
+
+#[test]
+fn the_models_numbers_are_offered_the_other_way_right_behind_it() {
+    let space_list = |romaji: &str, katakana: &str, answer: &str| {
+        let mut engine = InputMethodEngine::new();
+        seed_model_cache(&mut engine, katakana, "", &[answer]);
+        type_string(&mut engine, romaji);
+        engine.process_key(&press_key(Keysym::SPACE));
+        engine
+            .candidates()
+            .expect("conversion")
+            .candidates()
+            .iter()
+            .map(|c| (c.text.clone(), c.description.clone()))
+            .collect::<Vec<_>>()
+    };
+    let list = space_list("mittu", "ミッツ", "三つ");
+    assert_eq!(list[0].0, "三つ");
+    assert_eq!(list[1], ("3つ".to_string(), Some("数字".to_string())));
+    let list = space_list("nikaime", "ニカイメ", "2回目");
+    assert_eq!(list[1], ("二回目".to_string(), Some("漢数字".to_string())));
+    // digits the user typed are what they chose
+    let list = space_list("3tu", "3ツ", "3つ");
+    assert!(!list.iter().any(|(t, _)| t == "三つ"), "{list:?}");
+}
