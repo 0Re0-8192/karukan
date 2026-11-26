@@ -481,17 +481,14 @@ fn plurals_numbers_and_paths_beside_english() {
 #[test]
 fn a_plural_does_not_take_the_s_of_the_kana_after_it() {
     // `pack|shudou` (手動), not `packs|hudou`
-    for (typed, want) in [("mod packshudou", "mod packしゅどう")] {
-        let mut engine = InputMethodEngine::new();
-        engine.converters.kanji = None;
-        type_spaced(&mut engine, typed);
-        let list = candidates_after_space(&mut engine);
-        assert!(
-            !list.first().is_some_and(|f| f.contains("packs")),
-            "{typed}: {list:?}"
-        );
-        let _ = want;
-    }
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_spaced(&mut engine, "mod packshudou");
+    let list = candidates_after_space(&mut engine);
+    assert!(
+        !list.first().is_some_and(|f| f.contains("packs")),
+        "{list:?}"
+    );
 }
 
 #[test]

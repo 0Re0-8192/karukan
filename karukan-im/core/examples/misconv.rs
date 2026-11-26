@@ -69,7 +69,7 @@ impl Session {
                 '\n' => {
                     let r = self.key(RETURN, false);
                     let mut before = ctx.to_string();
-                    before.extend(committed.chars());
+                    before.push_str(&committed);
                     before.extend(actions(&r, "commit").filter_map(|a| a["text"].as_str()));
                     self.call(
                         "set_surrounding_text",
