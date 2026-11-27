@@ -175,16 +175,42 @@ pub(super) fn impossible_small_kana(kana: &str) -> bool {
 /// (`pack|shudou` しゅどう, not `packs|hudou`), the plural needs a particle
 /// after it (`relatives|ha`).
 fn listed(w: &str, after: &str) -> bool {
-    let words = words();
-    if words.contains(w) {
+    if derived(w) {
         return true;
     }
     let plural = [w.strip_suffix("es"), w.strip_suffix('s')]
         .into_iter()
         .flatten()
-        .any(|b| b.len() >= 4 && words.contains(b));
+        .any(|b| b.len() >= 4 && derived(b));
     let s_starts_syllable = after.starts_with(['a', 'i', 'u', 'e', 'o', 'h', 'y']);
     plural && (!s_starts_syllable || AFTER_NOUN.iter().any(|p| after.starts_with(p)))
+}
+
+/// A listed word, or one with -er, -ed or -ing on a listed word of four
+/// letters or more (`install|er`, `updat|er`, `scan|n|er`, `upload|ed`,
+/// `updat|ing`): the list holds the common words, not every form of them, and
+/// `installer` came out installえr, its `er` read as kana. None of these
+/// forms reads as kana (they end in r, d, g), so they are only taken where
+/// the keys are not kana anyway.
+fn derived(w: &str) -> bool {
+    let words = words();
+    if words.contains(w) {
+        return true;
+    }
+    let listed_base = |b: &str| {
+        b.len() >= 4
+            && (words.contains(b)
+                // update → updater, updated, updating
+                || words.contains(format!("{b}e").as_str())
+                // scan → scanner, debug → debugged
+                || (b.len() >= 4
+                    && b.as_bytes()[b.len() - 1] == b.as_bytes()[b.len() - 2]
+                    && !b"aeiou".contains(&b.as_bytes()[b.len() - 1])
+                    && words.contains(&b[..b.len() - 1])))
+    };
+    ["er", "ed", "ing"]
+        .iter()
+        .any(|suffix| w.strip_suffix(suffix).is_some_and(listed_base))
 }
 
 /// What a Japanese sentence goes on with after a noun: a particle, だ/です,

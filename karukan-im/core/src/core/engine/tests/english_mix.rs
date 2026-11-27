@@ -558,3 +558,22 @@ fn a_word_right_after_a_digit_is_still_english() {
     let list = candidates_after_space(&mut engine);
     assert!(list.iter().any(|t| t.starts_with("64bit")), "{list:?}");
 }
+
+#[test]
+fn a_listed_word_with_er_ed_or_ing_is_english_whole() {
+    // installer came out installえr: the list has install, not installer
+    for (typed, want) in [
+        ("installer", "installer"),
+        ("installerwo", "installerを"),
+        ("downloaderde", "downloaderで"),
+        ("uploadedno", "uploadedの"),
+        ("scannerga", "scannerが"),
+        ("installers", "installers"),
+    ] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_str(&mut engine, typed);
+        let list = candidates_after_space(&mut engine);
+        assert!(list.iter().any(|t| t == want), "{typed}: {list:?}");
+    }
+}
