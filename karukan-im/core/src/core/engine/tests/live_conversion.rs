@@ -185,6 +185,26 @@ fn test_engine_commit_keeps_pending_tail() {
 }
 
 #[test]
+fn test_commit_restores_an_english_word_the_pending_tail_ends() {
+    // nogauntil + Enter: the display was のがうんち + pending `l`, which
+    // never fired; settled, the l ends `until`. A short word stays out
+    // (wasedad is 早稲田d, not わせdad).
+    for (typed, live, want) in [
+        ("nogauntil", "のがうんち", "のがuntil"),
+        ("sekitancoal", "石炭こあ", "せきたんcoal"),
+        ("wasedad", "早稲田", "早稲田d"),
+    ] {
+        let mut engine = make_live_conversion_engine();
+        engine.converters.kanji = None;
+        for ch in typed.chars() {
+            engine.process_key(&press(ch));
+        }
+        set_live_text(&mut engine, live);
+        assert_eq!(engine.commit(), want, "{typed}");
+    }
+}
+
+#[test]
 fn test_conversion_keeps_pending_tail_of_live_candidate() {
     // "wasedad": the live suggestion converts only the settled reading
     // (わせだ→早稲田) and the pending `d` is displayed after it. Starting a

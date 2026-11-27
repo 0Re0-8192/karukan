@@ -45,7 +45,8 @@ impl InputMethodEngine {
             let unchanged = suggestion.is_none();
             let converted = suggestion.or_else(|| {
                 (full_reading.chars().any(|c| c.is_ascii_alphabetic())
-                    || super::english_mix::vowelless_run(&self.raw_keys))
+                    || super::english_mix::vowelless_run(&self.raw_keys)
+                    || super::english_mix::impossible_small_kana(&full_reading))
                 .then(|| full_reading.clone())
             });
             converted.and_then(|converted| {
@@ -512,6 +513,20 @@ impl InputMethodEngine {
             && ((caret_inside && self.live.enabled && self.live.shown)
                 || (self.pending_settles_differently()
                     && !self.live_text_with_pending().is_empty()));
+        // Unfired keystrokes that stay letters when settled were waiting for
+        // a vowel that never came, and may end an English word the live text
+        // could not show yet (`nogauntil` is のがうんち + l while typing):
+        // settled, the keys are English-mixed again (のがuntil, `sekitancoal`)
+        let letters_left = self.config.english_mix && {
+            let pending = self.input_buf.pending();
+            !pending.is_empty()
+                && self
+                    .converters
+                    .romaji
+                    .convert_settle(&pending)
+                    .chars()
+                    .any(|c| c.is_ascii_alphabetic())
+        };
         let live_text = if reconvert {
             String::new()
         } else {
@@ -524,6 +539,18 @@ impl InputMethodEngine {
                 .chunked_auto_suggest()
                 .unwrap_or_else(|| reading.clone());
             self.live_english(&converted).unwrap_or(converted)
+        } else if letters_left && !live_text.is_empty() {
+            // a word of four letters or more: a shorter one takes the kana
+            // before the letters by chance (`wase|dad` for 早稲田 + d)
+            self.live_english(&live_text)
+                .filter(|text| {
+                    let tail = text.len()
+                        - text
+                            .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                            .len();
+                    tail >= 4
+                })
+                .unwrap_or(live_text)
         } else {
             live_text
         };

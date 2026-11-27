@@ -141,9 +141,9 @@ fn vowel_of(c: char) -> Option<char> {
 
 /// Whether `kana` holds a small kana no Japanese word has where it stands:
 /// at the start (ぁちん, `latin`), after ん or another small kana (おんぃね,
-/// `online`; ふぃぇ, `file`), or after a kana it neither lengthens (かぁ)
-/// nor forms a sound with (ふぁ, てぃ, うぇ, きゃ). Typed so, the letters
-/// were English.
+/// `online`; ふぃぇ, `file`) unless it draws that one out (まぁぁ), or after
+/// a kana it neither lengthens (かぁ) nor forms a sound with (ふぁ, てぃ,
+/// うぇ, きゃ). Typed so, the letters were English.
 pub(super) fn impossible_small_kana(kana: &str) -> bool {
     let chars: Vec<char> = kana.chars().collect();
     chars.iter().enumerate().any(|(i, &c)| {
@@ -160,13 +160,29 @@ pub(super) fn impossible_small_kana(kana: &str) -> bool {
         let Some(&p) = i.checked_sub(1).and_then(|j| chars.get(j)) else {
             return true;
         };
+        // a small vowel drawn out after one of its own vowel, small ones
+        // too (まぁぁ, へぇぇ, きゃぁ)
+        let lengthens =
+            "ぁぃぅぇぉ".contains(c) && vowel_of(p).is_some() && vowel_of(p) == vowel_of(c);
+        if lengthens {
+            return false;
+        }
         if "んっぁぃぅぇぉゃゅょゎー".contains(p) {
             return true;
         }
-        let lengthens =
-            "ぁぃぅぇぉ".contains(c) && vowel_of(p).is_some() && vowel_of(p) == vowel_of(c);
-        !(combos.contains(p) || lengthens)
+        !combos.contains(p)
     })
+}
+
+/// Whether the keys start with a small vowel or ゃゅょゎ (`la`, `xyo`, `lwa`;
+/// not the っ of `ltu`, nor the ん of `xn`).
+fn small_kana_start(keys: &str) -> bool {
+    let b = keys.as_bytes();
+    matches!(b.first(), Some(b'l' | b'x'))
+        && matches!(
+            b.get(1),
+            Some(b'a' | b'i' | b'u' | b'e' | b'o' | b'y' | b'w')
+        )
 }
 
 /// A listed word, or the plural of one of four letters or more (`relatives`,
@@ -197,16 +213,19 @@ fn derived(w: &str) -> bool {
     if words.contains(w) {
         return true;
     }
+    // a base that is a form itself is not one to build on: the list holds
+    // inflections (owed), and owed + d + ing + s made `kon|oweddings` of
+    // このweddingsは
+    let base = |b: &str| words.contains(b) && !b.ends_with("ed") && !b.ends_with("ing");
     let listed_base = |b: &str| {
         b.len() >= 4
-            && (words.contains(b)
+            && (base(b)
                 // update → updater, updated, updating
-                || words.contains(format!("{b}e").as_str())
+                || base(format!("{b}e").as_str())
                 // scan → scanner, debug → debugged
-                || (b.len() >= 4
-                    && b.as_bytes()[b.len() - 1] == b.as_bytes()[b.len() - 2]
+                || (b.as_bytes()[b.len() - 1] == b.as_bytes()[b.len() - 2]
                     && !b"aeiou".contains(&b.as_bytes()[b.len() - 1])
-                    && words.contains(&b[..b.len() - 1])))
+                    && base(&b[..b.len() - 1])))
     };
     ["er", "ed", "ing"]
         .iter()
@@ -355,6 +374,12 @@ pub(super) fn split(
                 && b[end - 1] == b's'
                 && matches!(b[end], b'h' | b'y')
                 && !AFTER_NOUN.iter().any(|p| lower[end..].starts_with(p));
+            // and no kana after a word starts with a small vowel (`le` ぇ):
+            // no Japanese does, so the split that leaves one cut a word
+            // wrong (`ko|nosing|le` for `kono|single`)
+            if kana_after && small_kana_start(&lower[end..]) {
+                return;
+            }
             let gain = match (english, vowel_after || s_borrowed) {
                 (false, _) => 0,
                 (true, false) => len.pow(3),
@@ -373,7 +398,13 @@ pub(super) fn split(
             let run = &lower[i..end];
             let learned = learned(run);
             let named = names().contains(run);
-            if listed(run, &lower[end..]) || learned {
+            // a form the list only has the base of (bard → barded) whose last
+            // consonant would start the kana's first syllable took it from
+            // them: `bar|deatta` (であった), not `barded|eatta`
+            let borrowed_ending = !learned
+                && !words().contains(run)
+                && lower[end..].starts_with(['a', 'i', 'u', 'e', 'o']);
+            if (listed(run, &lower[end..]) && !borrowed_ending) || learned {
                 let edge = at_edge(&lower, i, end);
                 // the plural of an English word that reads as kana is English
                 // too (`relatives`, though `relative|sha` would also fit), of
@@ -515,7 +546,11 @@ impl InputMethodEngine {
             Unknown(String),
         }
         let is_blank = |c: char| c == ' ' || c == '\u{3000}';
-        let kana = |run: &str| self.kana_of(run).is_some();
+        // kana no Japanese has (`pageswo` ぱげすぉ) are no kana typing
+        let kana = |run: &str| {
+            self.kana_of(run)
+                .is_some_and(|k| !impossible_small_kana(&k))
+        };
         let learned = |w: &str| self.corrections.is_known(w);
         let foreign_after = |w: &str, at_start: bool, after_digit: bool| {
             self.is_foreign_after(w, at_start, after_digit)
@@ -583,7 +618,12 @@ impl InputMethodEngine {
                             Piece::English(w) => Part::Word(w),
                             Piece::Kana(k) | Piece::Typed(k) => Part::Kana(k, false),
                         })),
-                        None if kana(tok) => parts.push(Part::Kana(tok.to_string(), true)),
+                        // letters that hold no word stay kana even where the kana
+                        // are odd (わぃふぁい for Wi-Fi): only a word is a reason
+                        // to leave kana typing
+                        None if self.kana_of(tok).is_some() => {
+                            parts.push(Part::Kana(tok.to_string(), true))
+                        }
                         None => parts.push(Part::Unknown(tok.to_string())),
                     },
                 }
@@ -614,7 +654,9 @@ impl InputMethodEngine {
                     matches!(j.and_then(|j| parts.get(j)), Some(Part::Blank(_)))
                         && is_word(k.and_then(|k| parts.get(k)))
                 };
+                // nn is how ん is typed (`mann` まん), not an English ending
                 listed(&run.to_ascii_lowercase(), "")
+                    && !run.to_ascii_lowercase().ends_with("nn")
                     && alone(i.checked_sub(1))
                     && alone(Some(i + 1))
                     && (spaced_word(i.checked_sub(1), i.checked_sub(2))
@@ -769,7 +811,7 @@ impl InputMethodEngine {
         {
             return (raw != reading).then_some(raw);
         }
-        if !leftover && !self.has_foreign_word(&raw) {
+        if !leftover && !self.has_foreign_word(&raw) && !impossible_small_kana(reading) {
             return None;
         }
         let pieces = self.english_pieces(&raw)?;
@@ -854,6 +896,7 @@ impl InputMethodEngine {
         if !self.has_romaji_leftover(converted)
             && !self.has_foreign_word(&self.raw_keys)
             && !vowelless_run(&self.raw_keys)
+            && !impossible_small_kana(&self.input_buf.reading())
         {
             return self.learned_word_as_typed(&pending);
         }
@@ -1139,6 +1182,72 @@ mod tests {
     }
 
     #[test]
+    fn no_kana_after_a_word_starts_with_a_small_vowel() {
+        // ko|nosing|leha and kono|single|ha score alike, but no Japanese
+        // goes on with ぇ
+        let is_kana = |run: &str| {
+            let table = ["ko", "no", "le", "ha"];
+            let mut rest = run;
+            'outer: while !rest.is_empty() {
+                for r in table {
+                    if let Some(t) = rest.strip_prefix(r) {
+                        rest = t;
+                        continue 'outer;
+                    }
+                }
+                return false;
+            }
+            !run.is_empty()
+        };
+        let learned = |w: &str| w == "nosing" || w == "single";
+        let pieces = split("konosingleha", is_kana, learned, |_, _| false).unwrap();
+        assert_eq!(
+            pieces,
+            vec![
+                Piece::Kana("kono".into()),
+                Piece::English("single".into()),
+                Piece::Kana("ha".into())
+            ]
+        );
+        assert!(small_kana_start("le") && small_kana_start("xyo") && small_kana_start("lwa"));
+        assert!(!small_kana_start("ltu") && !small_kana_start("xn") && !small_kana_start("l"));
+    }
+
+    #[test]
+    fn a_form_of_a_listed_word_leaves_the_kana_their_consonant() {
+        // bard is listed and barded only derived from it: its d would start
+        // であった
+        let is_kana = |run: &str| {
+            let table = ["de", "e", "a", "tta", "ko", "u", "cha", "o"];
+            let mut rest = run;
+            'outer: while !rest.is_empty() {
+                for r in table {
+                    if let Some(t) = rest.strip_prefix(r) {
+                        rest = t;
+                        continue 'outer;
+                    }
+                }
+                return false;
+            }
+            !run.is_empty()
+        };
+        let show = |raw: &str| {
+            split(raw, is_kana, |_| false, |_, _| false).map(|ps| {
+                ps.iter()
+                    .map(|p| match p {
+                        Piece::English(w) => format!("[{w}]"),
+                        Piece::Kana(k) | Piece::Typed(k) => format!("<{k}>"),
+                    })
+                    .collect::<String>()
+            })
+        };
+        assert_eq!(show("bardeatta").as_deref(), Some("[bar]<deatta>"));
+        // and vs (english_extra.txt: SCOWL leaves abbreviations out) sits
+        // between kana
+        assert_eq!(show("kouchavsocha").as_deref(), Some("<koucha>[vs]<ocha>"));
+    }
+
+    #[test]
     fn the_typed_spelling_survives_the_model() {
         assert_eq!(
             keep_typed_spelling("izationhamuzukashii", "isationは難しい"),
@@ -1188,6 +1297,9 @@ mod tests {
             "うぇぶ",
             "ねゔぁろ",
             "くゎ",
+            "まぁぁ",
+            "へぇぇ",
+            "きゃぁ",
         ] {
             assert!(!impossible_small_kana(k), "{k}");
         }

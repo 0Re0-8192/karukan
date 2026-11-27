@@ -37,6 +37,8 @@ build
 data/
 # Tracked data: symbol descriptions / variants for the rewriter
 !karukan-engine/data/
+# Tracked data: the English word lists of the English-word mixing (THIRD_PARTY_LICENSES)
+!karukan-im/core/data/
 *.json
 !renovate.json
 *.cache

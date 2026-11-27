@@ -404,6 +404,20 @@ fn english_words_with_spaces_between_them() {
 }
 
 #[test]
+fn nn_beside_an_english_word_is_kana() {
+    // nn is how ん is typed: `mann` beside an English word is まん
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_spaced(&mut engine, "the mann");
+    let list = candidates_after_space(&mut engine);
+    assert_eq!(
+        list.first().map(String::as_str),
+        Some("the まん"),
+        "{list:?}"
+    );
+}
+
+#[test]
 fn japanese_typed_with_spaces_stays_kana() {
     for typed in ["kyou ha ame", "sore ha dame", "kono pc ha"] {
         let mut engine = InputMethodEngine::new();
@@ -569,6 +583,10 @@ fn a_listed_word_with_er_ed_or_ing_is_english_whole() {
         ("uploadedno", "uploadedの"),
         ("scannerga", "scannerが"),
         ("installers", "installers"),
+        // no form is built on a form (owed + d + ing + s)
+        ("konoweddingsha", "このweddingsは"),
+        // and a form with a word in it stays whole (re|seller)
+        ("resellerha", "resellerは"),
     ] {
         let mut engine = InputMethodEngine::new();
         engine.converters.kanji = None;
@@ -628,4 +646,36 @@ fn letters_with_no_vowel_show_as_typed_while_typing() {
     engine.converters.kanji = None;
     type_str(&mut engine, "tt");
     assert_eq!(engine.english_live, None);
+}
+
+#[test]
+fn kana_no_japanese_has_are_no_kana_typing() {
+    // pageswo reads wholly as kana, ぱげすぉ, but no Japanese has すぉ
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_str(&mut engine, "pageswo");
+    assert_eq!(engine.english_live.as_deref(), Some("pagesを"));
+    // and odd kana with no word in them stay kana (わぃふぁい)
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_spaced(&mut engine, "robotto walifai");
+    assert_eq!(engine.english_live, None);
+}
+
+#[test]
+fn drawn_out_small_kana_stay_kana() {
+    // a small vowel after one of its own vowel is Japanese: まぁぁ is no `max`
+    for typed in [
+        "maxaxa",
+        "hexexe",
+        "faxaxa",
+        "uwaxaxa",
+        "maxaxadesu",
+        "kyaxa",
+    ] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_str(&mut engine, typed);
+        assert_eq!(engine.english_live, None, "{typed}");
+    }
 }
