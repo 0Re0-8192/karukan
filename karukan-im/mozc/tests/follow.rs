@@ -16,6 +16,8 @@ fn cands_for(reading: &str) -> Vec<&'static str> {
         "きょう" => vec!["今日", "京"],
         "あめ" => vec!["アメリカから", "雨", "飴"],
         "あめが" => vec!["雨が", "飴が"],
+        "あめa" => vec!["雨a"],
+        "あめaが" => vec!["雨aが"],
         _ => vec![],
     }
 }
@@ -25,6 +27,8 @@ fn live_for(reading: &str) -> String {
     match reading {
         "あめ" => "雨",
         "あめが" => "雨が",
+        "あめa" => "雨a",
+        "あめaが" => "雨aが",
         r => r,
     }
     .to_string()
@@ -137,6 +141,16 @@ fn cmd_cmd(ty: u32, id: Option<i64>) -> Vec<u8> {
 
 /// Mozc's reply: a preedit of `segs` (text, highlighted) and candidates (id, value).
 fn mozc_reply(segs: &[(&str, bool)], cands: &[(i64, &str)], focused: bool) -> Vec<u8> {
+    mozc_reply_in(segs, cands, focused, 1)
+}
+
+/// The same in Mozc's composition `mode` (1 hiragana, 3 half-width ASCII).
+fn mozc_reply_in(
+    segs: &[(&str, bool)],
+    cands: &[(i64, &str)],
+    focused: bool,
+    mode: u64,
+) -> Vec<u8> {
     let mut o = W::new();
     o.uint(1, 5);
     o.bool(3, true);
@@ -172,7 +186,7 @@ fn mozc_reply(segs: &[(&str, bool)], cands: &[(i64, &str)], focused: bool) -> Ve
     }
     o.message(13, |s| {
         s.bool(1, true);
-        s.uint(2, 1);
+        s.uint(2, mode);
     });
     let mut w = W::new();
     w.bytes(1, &[0x08, 0x03]);
@@ -435,8 +449,55 @@ fn a_reply_to_a_test_key_or_a_request_does_not_end_it() {
 #[test]
 fn pending_romaji_is_not_a_reading() {
     let mut b = bridge();
+    // A Godan keyboard: its letters are romaji Mozc has not turned into kana yet.
+    set_table(&mut b, 30);
     assert!(flick(&mut b, "k", "k", &[]).is_none());
     assert!(flick(&mut b, "き", "きk", &[]).is_none());
+}
+
+#[test]
+fn letters_from_the_abc_layout_join_the_reading() {
+    let mut b = bridge();
+    flick(&mut b, "あ", "あ", &[]);
+    flick(&mut b, "め", "あめ", &[]).unwrap();
+    // The ABC layout: Mozc switches to English and the letters join the composition.
+    let key = tap_key('2');
+    assert!(b.handle(&key).is_none());
+    let r = b
+        .observe(&key, &mozc_reply_in(&[("あめa", false)], &[], false, 3))
+        .expect("still followed");
+    assert_eq!(preedit(&r), "雨a");
+    // Back to kana: the letters stay in the reading and the conversion goes on.
+    let r = b
+        .observe(
+            &kana_key("が"),
+            &mozc_reply(&[("あめaが", false)], &[], false),
+        )
+        .expect("still followed");
+    assert_eq!(preedit(&r), "雨aが");
+}
+
+#[test]
+fn english_from_the_start_is_left_alone() {
+    let mut b = bridge();
+    let key = tap_key('2');
+    assert!(b.handle(&key).is_none());
+    // In Mozc's English mode, and on the ABC table with Mozc still in hiragana mode.
+    assert!(
+        b.observe(&key, &mozc_reply_in(&[("a", false)], &[], false, 3))
+            .is_none()
+    );
+    assert!(
+        b.observe(&key, &mozc_reply(&[("ab", false)], &[], false))
+            .is_none()
+    );
+    assert!(
+        !b.backend()
+            .calls
+            .iter()
+            .any(|c| c.starts_with("set_reading")),
+        "the engine is not asked"
+    );
 }
 
 const STOP_KEY_TOGGLING: u32 = 25;

@@ -54,6 +54,18 @@ pub const SK_VIRTUAL_DOWN: u32 = 76;
 
 // CompositionMode
 pub const MODE_HIRAGANA: u32 = 1;
+const MODE_HALF_ASCII: u32 = 3;
+const MODE_FULL_ASCII: u32 = 4;
+
+/// Hiragana or katakana: a reading made of none is English typed on the ABC layout.
+pub fn is_kana(c: char) -> bool {
+    ('\u{3041}'..='\u{3096}').contains(&c) || ('\u{30a1}'..='\u{30fa}').contains(&c) || c == 'ー'
+}
+
+/// Mozc's English input modes: the 12-key keyboard's ABC layout switches to one mid-composition.
+pub fn is_ascii_mode(mode: u32) -> bool {
+    mode == MODE_HALF_ASCII || mode == MODE_FULL_ASCII
+}
 
 // KeyEvent.ModifierKey bits
 const M_CTRL: u64 = 1 | 32 | 256;
@@ -206,6 +218,12 @@ pub fn keysym(k: &Key) -> Option<u32> {
 
 /// `SpecialRomanjiTable` values that are plain QWERTY romaji: DEFAULT_TABLE (0) and Gboard's
 /// QWERTY_MOBILE_TO_HIRAGANA (20). Flick / 12-key tables stay with Mozc.
+/// A table whose letters are romaji Mozc may still turn into kana (`GODAN_TO_HIRAGANA`,
+/// `NOTOUCH_TO_HIRAGANA`). On the 12-key tables a letter is a letter, typed on the ABC layout.
+pub fn is_romaji_table(t: u32) -> bool {
+    t == 30 || t == 40
+}
+
 pub fn is_qwerty_romaji_table(t: u32) -> bool {
     t == 0 || t == 20
 }

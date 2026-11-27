@@ -667,18 +667,28 @@ impl<B: Backend> Bridge<B> {
 
     fn follow_amend(&mut self, mozc_reply: &[u8], settled: bool) -> Option<Vec<u8>> {
         // The revert after a commit rides on the hybrid exchange, so no hybrid, no follow.
+        // A composition followed so far keeps being followed when the ABC layout switches Mozc to
+        // English: the letters typed there join the reading.
+        let mode = self.mode == input::MODE_HIRAGANA
+            || (self.follow.is_some() && input::is_ascii_mode(self.mode));
         let can = self.hybrid
             && !self.active
             && self.ime_on
-            && self.mode == input::MODE_HIRAGANA
+            && mode
             && !input::is_qwerty_romaji_table(self.table);
         let Some(view) = can.then(|| mozc_view(mozc_reply)).flatten() else {
             self.end_follow();
             return None;
         };
-        if view.reading.chars().any(|c| c.is_ascii_alphabetic()) {
+        if input::is_romaji_table(self.table)
+            && view.reading.chars().any(|c| c.is_ascii_alphabetic())
+        {
             // Romaji still pending (a Godan keyboard): not a reading yet.
             self.end_follow();
+            return None;
+        }
+        if self.follow.is_none() && !view.reading.chars().any(input::is_kana) {
+            // English from the start (the ABC layout may type it on a kana table): nothing to convert.
             return None;
         }
         if view.converting {
