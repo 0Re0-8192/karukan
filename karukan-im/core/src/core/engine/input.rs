@@ -44,10 +44,9 @@ impl InputMethodEngine {
             let suggestion = self.chunked_auto_suggest();
             let unchanged = suggestion.is_none();
             let converted = suggestion.or_else(|| {
-                full_reading
-                    .chars()
-                    .any(|c| c.is_ascii_alphabetic())
-                    .then(|| full_reading.clone())
+                (full_reading.chars().any(|c| c.is_ascii_alphabetic())
+                    || super::english_mix::vowelless_run(&self.raw_keys))
+                .then(|| full_reading.clone())
             });
             converted.and_then(|converted| {
                 self.english_live = self.live_english(&converted);

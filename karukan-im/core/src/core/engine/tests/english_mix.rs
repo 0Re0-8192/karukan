@@ -577,3 +577,55 @@ fn a_listed_word_with_er_ed_or_ing_is_english_whole() {
         assert!(list.iter().any(|t| t == want), "{typed}: {list:?}");
     }
 }
+
+#[test]
+fn letters_with_no_vowel_are_typed_as_they_are() {
+    // ssh came out っsh, hmm hっm: no romaji has no vowel
+    for (typed, want) in [
+        ("ssh", "ssh"),
+        ("hmm", "hmm"),
+        ("npm", "npm"),
+        ("sshde", "sshで"),
+        ("pwd", "pwd"),
+    ] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_str(&mut engine, typed);
+        let list = candidates_after_space(&mut engine);
+        assert_eq!(
+            list.first().map(String::as_str),
+            Some(want),
+            "{typed}: {list:?}"
+        );
+    }
+    // a double consonant in romaji is still っ
+    // and so are the marks of the z keys (zl →, zk ↑)
+    for typed in ["sshi", "matte", "kitte", "atta", "kyouhaatta", "zl", "zk"] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_str(&mut engine, typed);
+        let list = candidates_after_space(&mut engine);
+        assert!(
+            !list.first().is_some_and(|f| f.is_ascii()),
+            "{typed}: {list:?}"
+        );
+    }
+}
+
+#[test]
+fn letters_with_no_vowel_show_as_typed_while_typing() {
+    // the reading of ssh is っ with sh pending, of npm ん with pm pending: no
+    // letter is left in it, but the keys can only be English
+    for (typed, conv, want) in [("ssh", "っ", "s"), ("npm", "ん", "n")] {
+        let mut engine = InputMethodEngine::new();
+        engine.converters.kanji = None;
+        type_str(&mut engine, typed);
+        assert_eq!(engine.live_english(conv).as_deref(), Some(want), "{typed}");
+        assert_eq!(engine.english_live.as_deref(), Some(want), "{typed}");
+    }
+    // a double consonant on its way to っ is left alone
+    let mut engine = InputMethodEngine::new();
+    engine.converters.kanji = None;
+    type_str(&mut engine, "tt");
+    assert_eq!(engine.english_live, None);
+}

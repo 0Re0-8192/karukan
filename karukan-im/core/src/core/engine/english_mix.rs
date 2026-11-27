@@ -229,6 +229,17 @@ fn at_edge(run: &str, i: usize, end: usize) -> bool {
     i == 0 && (end == run.len() || AFTER_NOUN.iter().any(|p| run[end..].starts_with(p)))
 }
 
+/// Whether the keys hold three letters or more with no vowel between other
+/// keys (ssh, npm, hmm): no romaji reads so, and with the last of them still
+/// pending (っ + sh) the reading has no letter left to say so.
+pub(super) fn vowelless_run(raw: &str) -> bool {
+    raw.split(|c: char| !c.is_ascii_alphabetic()).any(|run| {
+        run.len() >= 3
+            && !run.bytes().any(|b| b"aeiouAEIOU".contains(&b))
+            && !run.bytes().all(|b| b == b'n' || b == b'N')
+    })
+}
+
 /// How many letters at the head of `tok` (letters right after a digit) end
 /// a model number: one to three consonants, kana after them, and no word of
 /// three letters or more starting the letters (3055c|doraiba-, not 14|pro).
@@ -557,6 +568,13 @@ impl InputMethodEngine {
                         parts.push(Part::Number(tok[..k].to_string()));
                         parts.push(Part::Kana(tok[k..].to_string(), false));
                     }
+                    // letters with no vowel are no romaji (ssh came out っsh,
+                    // hmm hっm, npm んpm): they are typed as they are, unless
+                    // the rules turn them wholly into kana or a mark (nn ん,
+                    // zl →, zk ↑)
+                    _ if !tok.bytes().any(|b| b"aeiouAEIOU".contains(&b)) && !kana(tok) => {
+                        parts.push(Part::Word(tok.to_string()))
+                    }
                     _ => match split(tok, kana, learned, {
                         let after_digit = matches!(parts.last(), Some(Part::Number(_)));
                         move |w: &str, at_start: bool| foreign_after(w, at_start, after_digit)
@@ -733,7 +751,9 @@ impl InputMethodEngine {
         {
             return None;
         }
-        let leftover = self.has_romaji_leftover("");
+        // letters the settled reading still holds (っsh for ssh: the sh
+        // could still start しゃ while typing, but Space settles it) are left over
+        let leftover = self.has_romaji_leftover(reading);
         let raw = self.raw_keys.clone();
         // Edits around the keystrokes (cursor moves, mid-buffer inserts)
         // leave raw_keys stale; only trust it when it reproduces the reading.
@@ -831,7 +851,10 @@ impl InputMethodEngine {
         // nothing left over that cannot be kana: only a word that is English
         // all the same (`online`, `session`) or one the user spelled out
         // before turns the text to English
-        if !self.has_romaji_leftover(converted) && !self.has_foreign_word(&self.raw_keys) {
+        if !self.has_romaji_leftover(converted)
+            && !self.has_foreign_word(&self.raw_keys)
+            && !vowelless_run(&self.raw_keys)
+        {
             return self.learned_word_as_typed(&pending);
         }
         let romaji = &self.converters.romaji;
