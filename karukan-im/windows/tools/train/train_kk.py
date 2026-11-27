@@ -11,8 +11,11 @@ and stops cleanly when the file STOP appears in the output directory.
       --data wiki=sample_wikipedia.jsonl:0.35 cc=sample_llm-jp.jsonl:0.63 mine=mine_pairs.jsonl:0.02 \\
       --steps 20000 --vram-gb 6 --duty 0.5
 
+With --teacher (a model with the same tokenizer), the loss mixes in the teacher's distribution
+over each output token (distillation): --kd-alpha weighs it against the reference text.
+
 Resumes from OUT/ckpt when it exists."""
-import argparse, json, math, os, queue, random, subprocess, threading, time, unicodedata
+import argparse, json, math, os, queue, random, subprocess, threading, time, unicodedata, zlib
 
 import numpy as np
 import torch
@@ -43,6 +46,9 @@ ap.add_argument("--pad", type=int, default=0)
 ap.add_argument("--threads", type=int, default=8)
 ap.add_argument("--attn", default=None, help="attention implementation (sdpa / eager / flash_attention_2); default: the library's")
 ap.add_argument("--compile", action="store_true", help="torch.compile the transformer body")
+ap.add_argument("--teacher", default=None, help="distil from this model (same tokenizer): its distribution over each output token")
+ap.add_argument("--kd-alpha", type=float, default=0.5, help="weight of the teacher term (the rest is the reference text)")
+ap.add_argument("--kd-temp", type=float, default=1.0, help="temperature both distributions are softened by")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 torch.set_num_threads(a.threads)
@@ -73,7 +79,8 @@ class Source:
         self.start = np.concatenate([[0], nl[:-1] + 1]) if len(nl) else np.zeros(0, dtype=np.int64)
         self.end = nl
         self.n = len(self.end) - skip
-        self.perm = np.random.RandomState(a.seed + hash(name) % 1000).permutation(self.n) + skip
+        # crc32, not hash(): str hashes are salted per process, so the order changed with every run
+        self.perm = np.random.RandomState(a.seed + zlib.crc32(name.encode()) % 1000).permutation(self.n) + skip
         self.counter = 0
 
     def row(self, i):
@@ -223,6 +230,18 @@ if resume:
     rng.setstate(tuple(tuple(x) if isinstance(x, list) else x for x in st["rng"]))
     log("resumed at step", step)
 log("params %.1fM" % (sum(p.numel() for p in model.parameters()) / 1e6))
+teacher = None
+if a.teacher:
+    # the teacher's own tokenizer must be the student's: the distributions are compared id by id
+    assert open(os.path.join(a.teacher, "tokenizer.json"), "rb").read() == open(os.path.join(a.model, "tokenizer.json"), "rb").read(), \
+        "teacher and student tokenizers differ"
+    teacher = AutoModelForCausalLM.from_pretrained(a.teacher, dtype=torch.bfloat16,
+                                                   **({"attn_implementation": a.attn} if a.attn else {})).to(dev).eval()
+    teacher.config.use_cache = False
+    for p_ in teacher.parameters():
+        p_.requires_grad_(False)
+    log("teacher %s params %.1fM alpha %.2f temp %.2f" % (a.teacher, sum(p.numel() for p in teacher.parameters()) / 1e6,
+                                                         a.kd_alpha, a.kd_temp))
 
 
 def save():
@@ -273,7 +292,18 @@ def out_loss(ids, att, lab):
     lg = model.lm_head(h[m]).float()
     if CAP:
         lg = torch.tanh(lg / CAP) * CAP
-    return torch.nn.functional.cross_entropy(lg, tgt[m], reduction="sum")   # the caller divides by the step's token count
+    ce = torch.nn.functional.cross_entropy(lg, tgt[m], reduction="sum")   # the caller divides by the step's token count
+    if teacher is None:
+        return ce
+    # distillation: the teacher's distribution over each output token, the alternatives it
+    # weighs included, beside the reference text (KL(teacher || student), softened by T, x T^2)
+    with torch.no_grad():
+        th = teacher.model(input_ids=ids, attention_mask=att).last_hidden_state[:, :-1]
+        tl = teacher.lm_head(th[m]).float()
+    T = a.kd_temp
+    kd = torch.nn.functional.kl_div(torch.log_softmax(lg / T, -1), torch.log_softmax(tl / T, -1),
+                                    log_target=True, reduction="sum") * (T * T)
+    return (1 - a.kd_alpha) * ce + a.kd_alpha * kd
 
 
 model.train()
