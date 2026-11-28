@@ -63,10 +63,13 @@ def log(*m):
 
 nfkc = lambda s: unicodedata.normalize("NFKC", s)
 tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
-M_CTX, M_IN, M_OUT = tok.token_to_id(""), tok.token_to_id(""), tok.token_to_id("")
-EOS, PAD = a.eos, a.pad
-assert None not in (M_CTX, M_IN, M_OUT), "marker tokens missing from the tokenizer"
 enc = lambda s: tok.encode(s, add_special_tokens=False).ids
+# the jinen markers (U+EE02 context, U+EE00 input, U+EE01 output): one token each in jinen's
+# vocabulary, three byte tokens in zenz's, which the model was trained with all the same
+M_CTX, M_IN, M_OUT = ([tok.token_to_id(c)] if tok.token_to_id(c) is not None else enc(c)
+                      for c in ("\uee02", "\uee00", "\uee01"))
+assert M_CTX and M_IN and M_OUT, "marker tokens missing from the tokenizer"
+EOS, PAD = a.eos, a.pad
 
 
 class Source:
@@ -103,13 +106,13 @@ log("sources", [(s.name, s.n, s.weight / tot_w) for s in sources])
 
 def encode_row(r):
     ctx = nfkc(r.get("left_context") or "")
-    ids_p = [M_CTX] + enc(ctx) + [M_IN] + enc(nfkc(r["input"])) + [M_OUT]
+    ids_p = M_CTX + enc(ctx) + M_IN + enc(nfkc(r["input"])) + M_OUT
     ids_o = enc(nfkc(r["output"])) + [EOS]
     if len(ids_p) + len(ids_o) > a.max_len:
         if len(ids_p) + len(ids_o) - len(enc(ctx)) > a.max_len or not ctx:
             return None
         cut = len(ids_p) + len(ids_o) - a.max_len        # shave the oldest context
-        ids_p = [M_CTX] + ids_p[1 + cut:]
+        ids_p = M_CTX + ids_p[len(M_CTX) + cut:]
     return ids_p, ids_o
 
 
@@ -266,7 +269,7 @@ def evaluate():
     model.eval()
     ok, n = 0, min(100, len(held))
     for r in held[:n]:
-        p = [M_CTX] + enc(nfkc(r.get("left_context") or "")) + [M_IN] + enc(nfkc(r["input"])) + [M_OUT]
+        p = M_CTX + enc(nfkc(r.get("left_context") or "")) + M_IN + enc(nfkc(r["input"])) + M_OUT
         x = torch.tensor([p], device=dev)
         with torch.autocast(dev, dtype=torch.bfloat16, enabled=(dev == "cuda")):
             y = model.generate(x, attention_mask=torch.ones_like(x), max_new_tokens=80, do_sample=False,
@@ -280,7 +283,9 @@ def evaluate():
 CAP = getattr(model.config, "final_logit_softcapping", None)
 
 
-body = torch.compile(model.model) if a.compile else model.model
+# the transformer body: Qwen3 calls it model, GPT-2 (zenz) transformer
+trunk = lambda m: m.model if hasattr(m, "model") else m.transformer
+body = torch.compile(trunk(model)) if a.compile else trunk(model)
 
 
 def out_loss(ids, att, lab):
@@ -298,7 +303,7 @@ def out_loss(ids, att, lab):
     # distillation: the teacher's distribution over each output token, the alternatives it
     # weighs included, beside the reference text (KL(teacher || student), softened by T, x T^2)
     with torch.no_grad():
-        th = teacher.model(input_ids=ids, attention_mask=att).last_hidden_state[:, :-1]
+        th = trunk(teacher)(input_ids=ids, attention_mask=att).last_hidden_state[:, :-1]
         tl = teacher.lm_head(th[m]).float()
     T = a.kd_temp
     kd = torch.nn.functional.kl_div(torch.log_softmax(lg / T, -1), torch.log_softmax(tl / T, -1),
