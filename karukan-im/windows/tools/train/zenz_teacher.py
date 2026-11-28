@@ -34,6 +34,7 @@ ap.add_argument("--batch", type=int, default=64)
 ap.add_argument("--max-new", type=int, default=80)
 ap.add_argument("--show", type=int, default=10)
 ap.add_argument("--vram-gb", type=float, default=6.0)
+ap.add_argument("--gguf", default=None, help="a GGUF file in MODEL_DIR to load instead (zenz-v3.2 ships only that)")
 a = ap.parse_args()
 dev = "cuda"
 torch.cuda.set_per_process_memory_fraction(a.vram_gb / (torch.cuda.get_device_properties(0).total_memory / 2**30))
@@ -69,7 +70,7 @@ def enc(text):
         elif len(s) == 3 and s[1:] in VOCAB:
             ids += [VOCAB[s[0]], VOCAB[s[1:]]]
         else:
-            ids += [VOCAB.get(c, VOCAB["[UNK]"]) for c in s]
+            ids += [VOCAB[c] for c in s if c in VOCAB]   # a byte it lacks (the space) is dropped, as zenz's own tokenizer does
     return ids
 
 
@@ -88,7 +89,7 @@ def prompt(ctx, inp):
     return IN + enc(nfkc(inp)) + CTX + enc(ctx) + OUT
 
 
-model = GPT2LMHeadModel.from_pretrained(a.model, dtype=torch.bfloat16).to(dev).eval()
+model = GPT2LMHeadModel.from_pretrained(a.model, dtype=torch.bfloat16, **({"gguf_file": a.gguf} if a.gguf else {})).to(dev).eval()
 
 
 @torch.no_grad()

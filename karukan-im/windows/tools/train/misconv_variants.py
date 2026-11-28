@@ -8,7 +8,9 @@
             words with one reading stay wrong (女医/ジョイ, この/古野, まだ/馬田), and so does
             a name in other kanji (正男/正雄: UniDic gives names their reading as the lemma).
 
-  python -I misconv_variants.py LABEL=GLOB ... [--show-spelling N]   (needs fugashi + unidic-lite)
+  python -I misconv_variants.py LABEL=GLOB ... [--exclude-names] [--show-spelling N]   (needs fugashi + unidic-lite)
+
+--exclude-names leaves out the items whose expected text holds a person's name (UniDic 人名).
 """
 import glob
 import json
@@ -21,6 +23,7 @@ import fugashi
 
 args = [x for x in sys.argv[1:] if "=" in x]
 show = int(sys.argv[sys.argv.index("--show-spelling") + 1]) if "--show-spelling" in sys.argv else 0
+no_names = "--exclude-names" in sys.argv
 nfkc = lambda s: unicodedata.normalize("NFKC", s)
 MARKS = re.compile(r"[\s　、。,.・「」『』()（）\[\]【】!！?？:：;；\-‐ー〜~'\"“”‘’/／…‥]")
 TAG = fugashi.Tagger()
@@ -58,8 +61,19 @@ def load(p):
     return r
 
 
+def has_name(s):
+    """Whether the text holds a person's name (UniDic: 固有名詞, 人名): no model can know which
+    kanji 尾崎寔 or 佐伯三貴 is written in, so such items only measure luck."""
+    return any(getattr(w.feature, "pos2", None) == "固有名詞" and getattr(w.feature, "pos3", None) == "人名"
+               for w in TAG(nfkc(s)))
+
+
 runs = [(spec.split("=", 1)[0], load(spec.split("=", 1)[1])) for spec in args]
 ids = set.intersection(*(set(r) for _, r in runs))
+if no_names:
+    before = len(ids)
+    ids = {i for i in ids if not has_name(runs[0][1][i]["expected"])}
+    print(f"items with a person's name left out: {before - len(ids)} of {before}")
 src_of = {i: runs[0][1][i]["src"] for i in ids}
 GROUPS = [("Japanese (web, wiki, word)", {"web", "wiki", "word"}),
           ("numbers (num, num_ctx)", {"num", "num_ctx"}),
