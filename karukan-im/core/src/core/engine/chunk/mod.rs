@@ -67,6 +67,7 @@ impl InputMethodEngine {
                 ComposingChunk {
                     converted: reading.clone(),
                     reading,
+                    from_model: false,
                 }
             } else {
                 self.convert_new_chunk(reading, base_ctx, &combined)
@@ -240,14 +241,21 @@ impl InputMethodEngine {
         base_ctx: &str,
         combined: &str,
     ) -> ComposingChunk {
-        let converted = if reading.chars().any(is_japanese) {
+        let (converted, from_model) = if reading.chars().any(is_japanese) {
             let (lead, core, trail) = split_blanks(&reading);
             let lctx = self.lctx_for(base_ctx, &format!("{combined}{lead}"));
-            format!("{lead}{}{trail}", self.convert_chunk(core, &lctx))
+            let answer = self.chunk_answer(core, &lctx);
+            let from_model = answer.is_some();
+            let core = answer.unwrap_or_else(|| core.to_string());
+            (format!("{lead}{core}{trail}"), from_model)
         } else {
-            reading.clone()
+            (reading.clone(), false)
         };
-        ComposingChunk { reading, converted }
+        ComposingChunk {
+            reading,
+            converted,
+            from_model,
+        }
     }
 
     /// Configured maximum chunk length in chars, clamped to at least 1.
@@ -286,10 +294,28 @@ impl InputMethodEngine {
     /// Model conversion of one chunk's `reading` given `lctx`, falling back to
     /// the reading itself when the model yields nothing.
     pub(super) fn convert_chunk(&mut self, reading: &str, lctx: &str) -> String {
+        self.chunk_answer(reading, lctx)
+            .unwrap_or_else(|| reading.to_string())
+    }
+
+    /// The model's live conversion of one chunk, `None` when no model
+    /// answered (none loaded, resting, or nothing to convert).
+    fn chunk_answer(&mut self, reading: &str, lctx: &str) -> Option<String> {
         self.run_kana_kanji_conversion(reading, lctx, 1, Budget::Live)
             .into_iter()
             .next()
-            .unwrap_or_else(|| reading.to_string())
+    }
+
+    /// Every chunk with Japanese in it was answered by the model and the
+    /// model left them all as they were: the kana are its conversion, not
+    /// the absence of one.
+    pub(super) fn model_kept_reading(&self) -> bool {
+        let mut japanese = self
+            .chunks
+            .iter()
+            .filter(|c| c.reading.chars().any(is_japanese))
+            .peekable();
+        japanese.peek().is_some() && japanese.all(|c| c.from_model && c.converted == c.reading)
     }
 
     /// Insert a manual chunk boundary at the caret, then reconvert. A

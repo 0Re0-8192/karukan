@@ -620,6 +620,7 @@ fn test_filtered_conversion_replaces_live_display() {
     engine.chunks = vec![ComposingChunk {
         reading: "あい".to_string(),
         converted: "愛".to_string(),
+        from_model: true,
     }];
     engine.live.shown = true;
 

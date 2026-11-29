@@ -490,3 +490,45 @@ fn test_ctrl_shift_l_shows_aux_text() {
     );
     assert!(has_aux);
 }
+
+fn suggested(engine: &InputMethodEngine) -> Vec<String> {
+    engine
+        .shown_suggestions
+        .candidates()
+        .iter()
+        .map(|c| c.text.clone())
+        .collect()
+}
+
+fn nanka_engine() -> InputMethodEngine {
+    let mut engine = make_live_conversion_engine();
+    engine.dicts.system = Some(std::sync::Arc::new(dict_from_json(
+        r#"[{"reading":"なんか","candidates":[{"surface":"南下","score":1.0},{"surface":"軟化","score":2.0}]}]"#,
+    )));
+    engine
+}
+
+#[test]
+fn test_a_reading_the_model_keeps_heads_the_suggestions() {
+    // The model answers なんか with なんか: no live conversion to show, but
+    // its answer heads the list, not the dictionary's 南下 — a frontend
+    // showing only the list (Gboard's 12-key) offers the first one.
+    let mut engine = nanka_engine();
+    seed_model_cache(&mut engine, "ナンカ", "", &["なんか"]);
+    for k in "nanka".chars() {
+        engine.process_key(&press(k));
+    }
+    assert_eq!(suggested(&engine)[..3], ["なんか", "南下", "軟化"]);
+}
+
+#[test]
+fn test_no_model_answer_leaves_the_dictionary_first() {
+    // Kana with no model behind them are no answer: the list is the
+    // dictionary's, as before.
+    let mut engine = nanka_engine();
+    engine.converters.kanji = None;
+    for k in "nanka".chars() {
+        engine.process_key(&press(k));
+    }
+    assert_eq!(suggested(&engine).first().map(String::as_str), Some("南下"));
+}

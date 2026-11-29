@@ -77,6 +77,19 @@ impl InputMethodEngine {
             let preedit = self.set_composing_state();
             let reading = full_reading;
             let mut all_candidates = self.lookup_learning_suggestions(&reading);
+            // The model left the kana as they were (なんか, これ): that is its
+            // answer, and it takes the model's place ahead of the dictionary,
+            // whose 南下 would otherwise head the list — the first thing a
+            // frontend showing only this list (Gboard's 12-key) offers.
+            if self.mode.current() == InputMode::Hiragana
+                && self.input_buf.pending().is_empty()
+                && self.model_kept_reading()
+            {
+                append_candidates_dedup(
+                    &mut all_candidates,
+                    vec![Candidate::with_reading(reading.clone(), &reading)],
+                );
+            }
             append_candidates_dedup(&mut all_candidates, self.lookup_dict_candidates(&reading));
             // The rewriter's variants are of the settled reading alone: with a
             // romaji tail still being typed (は + `t`, heading for はて…) they

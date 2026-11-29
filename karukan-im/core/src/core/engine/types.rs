@@ -298,6 +298,9 @@ pub(in crate::core) struct ComposingChunk {
     /// Model conversion of `reading` — this chunk's slice of the live preedit.
     /// Falls back to `reading` when the model yields nothing.
     pub converted: String,
+    /// `converted` is the model's answer, not the fallback: a model that
+    /// left the kana as they were (なんか, これ) answered too.
+    pub from_model: bool,
 }
 
 /// Live conversion state. The displayed text itself is not stored: it is
