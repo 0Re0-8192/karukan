@@ -49,6 +49,8 @@ ap.add_argument("--compile", action="store_true", help="torch.compile the transf
 ap.add_argument("--teacher", default=None, help="distil from this model (same tokenizer): its distribution over each output token")
 ap.add_argument("--kd-alpha", type=float, default=0.5, help="weight of the teacher term (the rest is the reference text)")
 ap.add_argument("--kd-temp", type=float, default=1.0, help="temperature both distributions are softened by")
+ap.add_argument("--typed-readings", action="store_true", help="read 決して as ケッシテ and 何か as ナニカ (TYPED_READINGS)")
+ap.add_argument("--pause-file", default="", help="the GPU waits while this file exists and was touched in the last 2 minutes (a watcher touches it while VR runs)")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 torch.set_num_threads(a.threads)
@@ -104,9 +106,24 @@ tot_w = sum(s.weight for s in sources)
 log("sources", [(s.name, s.n, s.weight / tot_w) for s in sources])
 
 
+# Readings the corpus gives that nobody types: zenz-v2.5's rows read 決して as ケシテ (cc: 373 rows
+# against 195 for 消して), so けして came out 決して even after これ; and 何か as ナンカ, where なんか is
+# written in kana (Mozc: なんか 88, no 何か). Swapped for the reading typed, only where the surface and the
+# reading occur equally often in the row, so a row with 消して or なんか beside them is left alone.
+TYPED_READINGS = [("決して", "ケシテ", "ケッシテ"), ("何か", "ナンカ", "ナニカ")]
+
+
+def typed_input(inp, out):
+    for surface, read, typed in TYPED_READINGS:
+        if surface in out and read in inp and out.count(surface) == inp.count(read):
+            inp = inp.replace(read, typed)
+    return inp
+
+
 def encode_row(r):
     ctx = nfkc(r.get("left_context") or "")
-    ids_p = M_CTX + enc(ctx) + M_IN + enc(nfkc(r["input"])) + M_OUT
+    inp = typed_input(r["input"], r["output"]) if a.typed_readings else r["input"]
+    ids_p = M_CTX + enc(ctx) + M_IN + enc(nfkc(inp)) + M_OUT
     ids_o = enc(nfkc(r["output"])) + [EOS]
     if len(ids_p) + len(ids_o) > a.max_len:
         if len(ids_p) + len(ids_o) - len(enc(ctx)) > a.max_len or not ctx:
@@ -213,6 +230,31 @@ def wait_for_room(need):
         if os.path.exists(os.path.join(a.out, "STOP")):
             return
         time.sleep(30)
+    wait_while_running()
+
+
+def paused_by_file():
+    """--pause-file exists and is fresh: something the user runs (VR) wants the GPU. A watcher outside
+    this process touches it every 30 s while that runs, so a watcher that died lets the run go on."""
+    try:
+        return bool(a.pause_file) and time.time() - os.path.getmtime(a.pause_file) < 120
+    except OSError:
+        return False
+
+
+def wait_while_running():
+    """A VR session drops frames when the GPU is shared, so the run holds its memory and computes
+    nothing while --pause-file says so."""
+    since = None
+    while paused_by_file():
+        if since is None:
+            since = time.time()
+            log("paused: " + a.pause_file)
+        if os.path.exists(os.path.join(a.out, "STOP")):
+            return
+        time.sleep(30)
+    if since is not None:
+        log(f"resumed after {(time.time() - since) / 60:.0f} min")
 
 
 wait_for_room(a.vram_gb + 0.3)
