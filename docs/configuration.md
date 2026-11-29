@@ -14,7 +14,7 @@ strategy = "adaptive"           # 変換ストラテジー（adaptive / light / 
 num_candidates = 9              # 変換候補数（Space押下時）
 n_threads = 4                   # 推論スレッド数（0 = 全コア使用）
 model = "jinen-v2-small-karukan-q8"  # メインモデル（[models] のキーを指定）
-light_model = "jinen-v2-xsmall-q8"  # 軽量モデル（ビームサーチ・長文用。[models] のキーを指定）
+light_model = "jinen-v2-xsmall-karukan-q8"  # 軽量モデル（ビームサーチ・長文用。[models] のキーを指定）
 use_context = true              # Surrounding Textを変換に使用する
 context_chars = 25              # 変換に使う前後テキストの最大文字数
 persona = ""                    # 変換ペルソナ（例: "プログラミング"。[変換ペルソナ](persona.md) 参照）
@@ -58,17 +58,20 @@ phrases = [                    # フレーズ一覧（書くと既定一覧ご�
 - 文字列: ローカルの GGUF ファイルのパス。`tokenizer.json` は GGUF と同じディレクトリに置きます
 - `{ repo = "...", filename = "..." }`: Hugging Face のリポジトリと GGUF ファイル名。初回起動時にバックグラウンドで自動ダウンロードされます。`tokenizer.json` は同じリポジトリから読み込みます
 
-既定で以下の7モデルが定義済みです（ユーザーの `config.toml` の `[models]` はキー単位でマージされ、同じキーは上書き、既定のエントリはそのまま残ります）。
+既定で以下の8モデルが定義済みです（ユーザーの `config.toml` の `[models]` はキー単位でマージされ、同じキーは上書き、既定のエントリはそのまま残ります）。
 
 | モデルキー | ベースモデル | パラメータ数 | Accuracy@1 (NFKC) |
 |---------|-----------|-----------|------:|
-| [`jinen-v2-small-karukan-q8`](https://huggingface.co/OReOOreoaaaa/jinen-v2-small-karukan.gguf)（デフォルト。jinen-v2-small の追加学習版） | Qwen3 | 109M | 87.5% |
+| [`jinen-v2-small-karukan-q8`](https://huggingface.co/OReOOreoaaaa/jinen-v2-small-karukan.gguf)（デフォルト。jinen-v2-small の追加学習版 r17） | Qwen3 | 109M | 85.5% |
 | [`jinen-v2-small-q8`](https://huggingface.co/togatogah/jinen-v2-small.gguf) | Qwen3 | 109M | 86.5% |
-| [`jinen-v2-xsmall-q8`](https://huggingface.co/togatogah/jinen-v2-xsmall.gguf)（軽量モデルのデフォルト） | Qwen3 | 36M | 79.0% |
+| [`jinen-v2-xsmall-karukan-q8`](https://huggingface.co/OReOOreoaaaa/jinen-v2-xsmall-karukan.gguf)（軽量モデルのデフォルト。jinen-v2-xsmall の追加学習版 r17x） | Qwen3 | 36M | 81.5% |
+| [`jinen-v2-xsmall-q8`](https://huggingface.co/togatogah/jinen-v2-xsmall.gguf) | Qwen3 | 36M | 79.0% |
 | [`jinen-v2-small-q5`](https://huggingface.co/togatogah/jinen-v2-small.gguf) | Qwen3 | 109M | 86.0% |
 | [`jinen-v2-xsmall-q5`](https://huggingface.co/togatogah/jinen-v2-xsmall.gguf) | Qwen3 | 36M | 79.0% |
 | [`jinen-v1-small-q5`](https://huggingface.co/togatogah/jinen-v1-small.gguf) | GPT-2 | 90M | 76.5% |
 | [`jinen-v1-xsmall-q5`](https://huggingface.co/togatogah/jinen-v1-xsmall.gguf) | GPT-2 | 26M | 71.0% |
+
+Accuracy@1 は AJIMEE-Bench(文全体の変換)。`-karukan` の 2 つは IME の打ち方(短い読みを左文脈つきで変換、文脈のない打ち始めはふつうの書き方)に合わせたもので、karukan に打ち込んだときの成績はこちらが上です(文脈なしの短い表現 1,500 問: small 84.1% → 86.1%、xsmall 84.1% → 85.8%)。
 
 `-q8` は Q8_0、`-q5` は Q5_K_M で量子化したものです。Q8_0 はファイルが大きい（small で 117MB と 81MB、xsmall で 39MB と 28MB）代わりに、複数のトークンをまとめて評価するときの計算が軽く、打鍵ごとの変換も Space での変換も速くなります。メモリやダウンロードの量を抑えたい場合は `-q5` を指定してください。
 

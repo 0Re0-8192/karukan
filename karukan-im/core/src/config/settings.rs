@@ -630,13 +630,26 @@ num_candidates = 3
     fn test_default_models_resolve() {
         let settings = Settings::default();
         assert_eq!(settings.conversion.model, "jinen-v2-small-karukan-q8");
-        assert_eq!(settings.conversion.light_model, "jinen-v2-xsmall-q8");
+        assert_eq!(
+            settings.conversion.light_model,
+            "jinen-v2-xsmall-karukan-q8"
+        );
         let source = settings.model_source(&settings.conversion.model).unwrap();
         assert_eq!(
             source,
             ModelSource::HuggingFace {
                 repo: "OReOOreoaaaa/jinen-v2-small-karukan.gguf".to_string(),
-                filename: "jinen-v2-small-karukan-r9b-Q8_0.gguf".to_string(),
+                filename: "jinen-v2-small-karukan-r17-Q8_0.gguf".to_string(),
+            }
+        );
+        let light = settings
+            .model_source(&settings.conversion.light_model)
+            .unwrap();
+        assert_eq!(
+            light,
+            ModelSource::HuggingFace {
+                repo: "OReOOreoaaaa/jinen-v2-xsmall-karukan.gguf".to_string(),
+                filename: "jinen-v2-xsmall-karukan-r17x-Q8_0.gguf".to_string(),
             }
         );
         for key in settings.models.keys() {
