@@ -639,7 +639,7 @@ num_candidates = 3
             source,
             ModelSource::HuggingFace {
                 repo: "OReOOreoaaaa/jinen-v2-small-karukan.gguf".to_string(),
-                filename: "jinen-v2-small-karukan-r17-Q8_0.gguf".to_string(),
+                filename: "jinen-v2-small-karukan-r18-Q8_0.gguf".to_string(),
             }
         );
         let light = settings
@@ -649,7 +649,7 @@ num_candidates = 3
             light,
             ModelSource::HuggingFace {
                 repo: "OReOOreoaaaa/jinen-v2-xsmall-karukan.gguf".to_string(),
-                filename: "jinen-v2-xsmall-karukan-r17x-Q8_0.gguf".to_string(),
+                filename: "jinen-v2-xsmall-karukan-r18x-Q8_0.gguf".to_string(),
             }
         );
         for key in settings.models.keys() {

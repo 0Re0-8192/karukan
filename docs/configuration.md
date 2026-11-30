@@ -62,16 +62,16 @@ phrases = [                    # フレーズ一覧（書くと既定一覧ご�
 
 | モデルキー | ベースモデル | パラメータ数 | Accuracy@1 (NFKC) |
 |---------|-----------|-----------|------:|
-| [`jinen-v2-small-karukan-q8`](https://huggingface.co/OReOOreoaaaa/jinen-v2-small-karukan.gguf)（デフォルト。jinen-v2-small の追加学習版 r17） | Qwen3 | 109M | 85.5% |
+| [`jinen-v2-small-karukan-q8`](https://huggingface.co/OReOOreoaaaa/jinen-v2-small-karukan.gguf)（デフォルト。jinen-v2-small の追加学習版 r18） | Qwen3 | 109M | 84.0% |
 | [`jinen-v2-small-q8`](https://huggingface.co/togatogah/jinen-v2-small.gguf) | Qwen3 | 109M | 86.5% |
-| [`jinen-v2-xsmall-karukan-q8`](https://huggingface.co/OReOOreoaaaa/jinen-v2-xsmall-karukan.gguf)（軽量モデルのデフォルト。jinen-v2-xsmall の追加学習版 r17x） | Qwen3 | 36M | 81.5% |
+| [`jinen-v2-xsmall-karukan-q8`](https://huggingface.co/OReOOreoaaaa/jinen-v2-xsmall-karukan.gguf)（軽量モデルのデフォルト。jinen-v2-xsmall の追加学習版 r18x） | Qwen3 | 36M | 82.5% |
 | [`jinen-v2-xsmall-q8`](https://huggingface.co/togatogah/jinen-v2-xsmall.gguf) | Qwen3 | 36M | 79.0% |
 | [`jinen-v2-small-q5`](https://huggingface.co/togatogah/jinen-v2-small.gguf) | Qwen3 | 109M | 86.0% |
 | [`jinen-v2-xsmall-q5`](https://huggingface.co/togatogah/jinen-v2-xsmall.gguf) | Qwen3 | 36M | 79.0% |
 | [`jinen-v1-small-q5`](https://huggingface.co/togatogah/jinen-v1-small.gguf) | GPT-2 | 90M | 76.5% |
 | [`jinen-v1-xsmall-q5`](https://huggingface.co/togatogah/jinen-v1-xsmall.gguf) | GPT-2 | 26M | 71.0% |
 
-Accuracy@1 は AJIMEE-Bench(文全体の変換)。`-karukan` の 2 つは IME の打ち方(短い読みを左文脈つきで変換、文脈のない打ち始めはふつうの書き方)に合わせたもので、karukan に打ち込んだときの成績はこちらが上です(文脈なしの短い表現 1,500 問: small 84.1% → 86.1%、xsmall 84.1% → 85.8%)。
+Accuracy@1 は AJIMEE-Bench(文全体の変換)。`-karukan` の 2 つは IME の打ち方(短い読みを左文脈つきで変換、文脈のない打ち始めはふつうの書き方、くだけた言い方)に合わせたもので、karukan に打ち込んだときの成績はこちらが上です(文脈なしの短い表現 1,500 問: small 84.1% → 86.1%、xsmall 84.1% → 85.7%。くだけた言い方 1,200 問で別の語になる割合: small 6.5% → 5.1%、xsmall 8.3% → 6.1%)。
 
 `-q8` は Q8_0、`-q5` は Q5_K_M で量子化したものです。Q8_0 はファイルが大きい（small で 117MB と 81MB、xsmall で 39MB と 28MB）代わりに、複数のトークンをまとめて評価するときの計算が軽く、打鍵ごとの変換も Space での変換も速くなります。メモリやダウンロードの量を抑えたい場合は `-q5` を指定してください。
 

@@ -9,8 +9,8 @@
 param(
     [string]$Dist,
     [string]$Out,
-    [string]$SmallGguf = 'D:\Projects\train-data\hf_r17',
-    [string]$XsmallGguf = 'D:\Projects\train-data\hf_r17x',
+    [string]$SmallGguf = 'D:\Projects\train-data\hf_r18',
+    [string]$XsmallGguf = 'D:\Projects\train-data\hf_r18x',
     [string]$Build = 'D:\cargo-target\karukan\release',
     [string]$Setup = 'D:\cargo-target\karukan\release\karukan-setup.exe',
     [switch]$NoZip
@@ -21,13 +21,13 @@ if (-not $Dist) { $Dist = Join-Path $root 'dist' }
 if (-not $Out) { $Out = Join-Path $root 'release' }
 
 # what goes in, pinned (the published small and xsmall models, the v0.1.0 dictionary)
-$SmallRepo = 'OReOOreoaaaa/jinen-v2-small-karukan.gguf'; $SmallRev = 'ba6ef6d3b715c48a7f0346050a6b2a3d288686de'
-$SmallFile = 'jinen-v2-small-karukan-r17-Q8_0.gguf'
-$XsmallRepo = 'OReOOreoaaaa/jinen-v2-xsmall-karukan.gguf'; $XsmallRev = '84248a21f99117797722daf4a0d6c98855ad3443'
-$XsmallFile = 'jinen-v2-xsmall-karukan-r17x-Q8_0.gguf'
+$SmallRepo = 'OReOOreoaaaa/jinen-v2-small-karukan.gguf'; $SmallRev = '21d1ae9183e42bc5dc8e4e4c5935853036ead48b'
+$SmallFile = 'jinen-v2-small-karukan-r18-Q8_0.gguf'
+$XsmallRepo = 'OReOOreoaaaa/jinen-v2-xsmall-karukan.gguf'; $XsmallRev = 'a4b8f49082201cdc863a2c7e2cc11958d0fe11f1'
+$XsmallFile = 'jinen-v2-xsmall-karukan-r18x-Q8_0.gguf'
 $Sha = @{
-    $SmallFile                  = 'f76b47924fca645505cddc261bc8cc3a9fae0eea622053d6ab4702bc9625dec9'
-    $XsmallFile                 = 'd792afee4ebf0ec8c26c53a2092c0f4799a932c498535a7a2ef0614fdda3e90e'
+    $SmallFile                  = '63905c14fa907dd0ea91460135cb19825c31bd3a6ccd539f26dcc919e6ff73aa'
+    $XsmallFile                 = '40fbe930b79741dc4c76f5740f68b0d0b845a813269ed6d63de51f1ca476e63d'
     'tokenizer.json'            = '477c91a788bf97e7ed993a4441cfb2c4d60033e505ade17d6c367bc09ed6e6ba'
     'dict.bin'                  = 'd85fed3c7e408e67f4a5dbe2314338366ed6183e0498d2726bc5a4dcaf5bb83b'
 }

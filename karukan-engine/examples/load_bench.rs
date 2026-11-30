@@ -95,7 +95,7 @@ fn main() {
     let mut threads = 4u32;
     let mut gap = 0u64;
     let mut repo = "OReOOreoaaaa/jinen-v2-small-karukan.gguf".to_string();
-    let mut file = "jinen-v2-small-karukan-r17-Q8_0.gguf".to_string();
+    let mut file = "jinen-v2-small-karukan-r18-Q8_0.gguf".to_string();
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
