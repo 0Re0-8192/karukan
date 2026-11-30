@@ -22,6 +22,8 @@ ap.add_argument("mozc_dir")
 ap.add_argument("-o", "--out", required=True)
 ap.add_argument("--extra", type=int, default=2)
 ap.add_argument("--max-cost", type=int, default=9500)
+ap.add_argument("--min-cost", type=int, default=0,
+                help="entries cheaper than this are left out of the choice: Mozc's cost 0 marks special entries (かく 各), not the usual word")
 ap.add_argument("--seed", type=int, default=1)
 a = ap.parse_args()
 
@@ -45,7 +47,7 @@ for p in sorted(glob.glob(os.path.join(a.mozc_dir, "mozc_dictionary*.txt"))):
         if len(f) < 5 or not HIRA.match(f[0]) or not ok_surface(f[4]):
             continue
         cost = int(f[3])
-        if cost > a.max_cost:
+        if cost > a.max_cost or cost < a.min_cost:
             continue
         r = to_kata(f[0])
         if r not in best or cost < best[r][0]:

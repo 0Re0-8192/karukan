@@ -41,6 +41,12 @@ ap.add_argument("--items", help="write misconv items instead of training rows")
 ap.add_argument("--n-items", type=int, default=1500, help="spans (an item each with no context, one more with it)")
 ap.add_argument("--legacy-items", action="store_true", help="the first held-out set's shape: no-context items only, src short_<kind>")
 ap.add_argument("--pos-cap", type=int, default=0, help="most spans per part of speech, so verbs and adjectives are not drowned by nouns")
+ap.add_argument("--casual", action="store_true",
+                help="only spoken-style text: a span ending at the first casual turn of phrase in the row (CASUAL)")
+ap.add_argument("--forward", action="store_true",
+                help="with --casual: a phrase that opens what follows (OPENER: 要は, てか) starts the span instead")
+ap.add_argument("--ctx-share", type=float, default=0.0,
+                help="share of training rows written with the text before them as left context")
 a = ap.parse_args()
 rng = random.Random(a.seed)
 TAG = fugashi.Tagger()
@@ -50,6 +56,12 @@ KATA = re.compile(r"^[ァ-ヺー]+$")
 ENDS = "。！？!?」』）)"
 MARKS = {"、": "、", "。": "。", "！": "！", "？": "？", "!": "！", "?": "？"}
 ATTACH = {"助詞", "助動詞", "接尾辞"}
+# turns of phrase that mark spoken, casual Japanese
+CASUAL = re.compile(r"(?<![一-鿿])要は|(?:^|[、。！？!?\s」])(?:てか|つーか)(?!ら)|ぶっちゃけ|めっちゃ|めちゃくちゃ|マジで|まじで|やば[いかっ]|じゃん|っしょ|じゃね|"
+                    r"だっけ|っぽい|ちゃう|ちゃった|といて|とくわ|ねー|なー|そっか|"
+                    r"[わかさまらなたが]ん[。、！？!?]|だろ[。？！]|だよな|よな[。！？]|かな[。？]|ぜ[。！]|わ[。！]|"
+                    r"いいや|しよっか|やっぱ|とりあえず|みたいな")
+OPENER = re.compile(r"要は|てか|つーか|ぶっちゃけ|やっぱ|とりあえず|まじで|マジで|めっちゃ|めちゃくちゃ")
 POS = {"動詞": "verb", "名詞": "noun", "代名詞": "pron", "形容詞": "adj", "形状詞": "adj", "副詞": "adv",
        "感動詞": "interj", "連体詞": "adnom", "接続詞": "conj"}
 
@@ -88,6 +100,8 @@ def span(bs, i, k):
         return None
     if take[0][4] in ATTACH:      # の, を, 月 left over after a digit or a letter: never typed alone
         return None
+    if "".join(b[3] for b in take).count("ー") != "".join(b[2] for b in take).count("ー"):
+        return None               # UniDic reads ねー as ネエ: not what is typed
     reading = "".join(b[2] for b in take)
     surface = "".join(b[3] for b in take)
     if take[-1][1] - take[0][0] != len(surface):      # a blank inside
@@ -176,6 +190,8 @@ with open(a.inp, encoding="utf-8") as f:
         if not text or len(text) > 200:
             continue
         n_src += 1
+        if a.casual and not CASUAL.search(text):
+            continue
         bs = bunsetsu(TAG(text))
         if not bs:
             continue
@@ -187,14 +203,34 @@ with open(a.inp, encoding="utf-8") as f:
             if bs[i - 1][2] is None and bs[i - 1][3] in "。！？!?":
                 heads.add(i)
         cands = []
-        for i in sorted(heads):
-            if i < len(bs):
-                cands.append(("head", i))
-        inner = [i for i in range(len(bs)) if i not in heads and bs[i][2] is not None]
-        if inner and rng.random() < a.inner:
-            cands.append(("inner", rng.choice(inner)))
-        for kind, i in cands:
-            got = span(bs, i, k_bunsetsu())
+        if a.casual:
+            # spans holding a casual turn of phrase: ending in it (使わん, じゃん), or, for one that
+            # opens what follows (要は, てか, やっぱ), starting there and running on (要は使わん)
+            m = CASUAL.search(text)
+            if not m:
+                continue
+            k = k_bunsetsu()
+            opener = OPENER.search(m.group())
+            if opener and a.forward:
+                at = m.start() + opener.start()
+                start = next((i for i, b in enumerate(bs) if b[0] <= at < b[1]), None)
+                if start is None:
+                    continue
+                cands.append(("casual", start, min(max(k, 2), len(bs) - start)))
+            else:
+                end = next((i for i, b in enumerate(bs) if b[0] <= m.end() - 1 < b[1]), None)
+                if end is None:
+                    continue
+                cands.append(("casual", max(0, end - k + 1), min(k, end + 1)))
+        else:
+            for i in sorted(heads):
+                if i < len(bs):
+                    cands.append(("head", i, k_bunsetsu()))
+            inner = [i for i in range(len(bs)) if i not in heads and bs[i][2] is not None]
+            if inner and rng.random() < a.inner:
+                cands.append(("inner", rng.choice(inner), k_bunsetsu()))
+        for kind, i, k in cands:
+            got = span(bs, i, k)
             if not got:
                 continue
             if seen[got] >= a.cap:
@@ -224,7 +260,8 @@ if a.items:
 else:
     rows = rows[:a.max_rows]
     with open(a.out, "w", encoding="utf-8", newline="\n") as out:
-        for kind, (reading, surface), _, _ in rows:
-            out.write(json.dumps({"input": reading, "output": surface, "left_context": None}, ensure_ascii=False) + "\n")
+        for kind, (reading, surface), before, _ in rows:
+            lctx = before if before.strip() and rng.random() < a.ctx_share else None
+            out.write(json.dumps({"input": reading, "output": surface, "left_context": lctx}, ensure_ascii=False) + "\n")
     kinds = Counter(r[0] for r in rows)
     print(f"{len(rows)} rows ({dict(kinds)}) from {n_src} source rows; distinct pairs {len(seen)}", file=sys.stderr)
