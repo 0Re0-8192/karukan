@@ -164,20 +164,31 @@ impl Dictionary {
 
         // Trie data
         let trie_bytes: &[u8] = &self.trie.0;
-        w.write_all(&(trie_bytes.len() as u32).to_le_bytes())?;
+        let trie_len = u32::try_from(trie_bytes.len())
+            .map_err(|_| DictError::Format("trie exceeds u32 length limit".to_string()))?;
+        w.write_all(&trie_len.to_le_bytes())?;
         w.write_all(trie_bytes)?;
 
         // Entries
-        w.write_all(&(self.entries.len() as u32).to_le_bytes())?;
+        let num_entries = u32::try_from(self.entries.len())
+            .map_err(|_| DictError::Format("entry count exceeds u32 limit".to_string()))?;
+        w.write_all(&num_entries.to_le_bytes())?;
         for entry in &self.entries {
             let reading_bytes = entry.reading.as_bytes();
-            w.write_all(&(reading_bytes.len() as u16).to_le_bytes())?;
+            let reading_len = u16::try_from(reading_bytes.len())
+                .map_err(|_| DictError::Format("reading exceeds u16 length limit".to_string()))?;
+            w.write_all(&reading_len.to_le_bytes())?;
             w.write_all(reading_bytes)?;
 
-            w.write_all(&(entry.candidates.len() as u16).to_le_bytes())?;
+            let num_candidates = u16::try_from(entry.candidates.len())
+                .map_err(|_| DictError::Format("candidate count exceeds u16 limit".to_string()))?;
+            w.write_all(&num_candidates.to_le_bytes())?;
             for cand in &entry.candidates {
                 let surface_bytes = cand.surface.as_bytes();
-                w.write_all(&(surface_bytes.len() as u16).to_le_bytes())?;
+                let surface_len = u16::try_from(surface_bytes.len()).map_err(|_| {
+                    DictError::Format("surface exceeds u16 length limit".to_string())
+                })?;
+                w.write_all(&surface_len.to_le_bytes())?;
                 w.write_all(surface_bytes)?;
                 w.write_all(&cand.score.to_le_bytes())?;
             }
@@ -361,7 +372,12 @@ impl Dictionary {
         let mut ranked: Vec<(f32, PredictiveMatch<'a>)> = pool
             .into_iter()
             .flat_map(|entry| {
-                let remaining = (entry.reading.chars().count() - base_chars) as f32;
+                let remaining = entry
+                    .reading
+                    .chars()
+                    .count()
+                    .saturating_sub(base_chars)
+                    .max(1) as f32;
                 let penalty = 500.0 * (50.0 * remaining).ln();
                 entry.candidates.iter().map(move |candidate| {
                     (
@@ -434,10 +450,15 @@ impl Dictionary {
         let mut groups: HashMap<String, Vec<String>> = HashMap::new();
         let mut order: Vec<String> = Vec::new();
 
-        for line in reader.lines() {
+        for (idx, line) in reader.lines().enumerate() {
             let line = line?;
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            let line = line.trim_end_matches(['\r', '\n']);
+            let line = if idx == 0 {
+                line.strip_prefix('\u{feff}').unwrap_or(line)
+            } else {
+                line
+            };
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
                 continue;
             }
 
@@ -1131,5 +1152,21 @@ col0,col1,col2,4500,今日,col5,col6,col7,col8,col9,col10,キョウ
         let map = parse_sudachi_csv(f.path()).unwrap();
         assert_eq!(map.len(), 1);
         assert!(map.contains_key("オッケー"));
+    }
+
+    #[test]
+    fn test_mozc_tsv_bom_and_rank_predictive_zero_remaining() {
+        let mut f = NamedTempFile::new().unwrap();
+        f.write_all("\u{feff}きょう\t今日\t名詞\t\r\nきょうと\t京都\t名詞\t\r\n".as_bytes())
+            .unwrap();
+        f.flush().unwrap();
+
+        let dict = Dictionary::build_from_mozc_tsv(f.path()).unwrap();
+        assert!(dict.exact_match_search("きょう").is_some());
+        let matches = dict.predictive_search("きょう", 10);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].reading, "きょうと");
+        let expanded = dict.predictive_search_expanded("きょう", &[String::new()], 10);
+        assert_eq!(expanded.len(), 2);
     }
 }

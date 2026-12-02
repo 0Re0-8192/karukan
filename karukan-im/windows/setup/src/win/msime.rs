@@ -3,10 +3,11 @@
 //! Mozc's importer uses), and the text files IMEs export (MS-IME's
 //! UTF-16 export, Mozc / Google 日本語入力 TSV, Shift_JIS from older tools).
 
+use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::Globalization::{MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CLSIDFromProgID, COINIT_APARTMENTTHREADED, CoCreateInstance,
-    CoInitializeEx,
+    CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Input::Ime::{
     IFED_E_NO_ENTRY, IFED_POS_ALL, IFED_REG_USER, IFED_S_EMPTY_DICTIONARY, IFED_S_MORE_ENTRIES,
@@ -27,11 +28,24 @@ pub struct Entry {
 /// The columns after the word when the source gave none.
 pub const NOUN: &str = "名詞\t";
 
+struct ComInitialization;
+
+impl Drop for ComInitialization {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
 /// The words of Microsoft IME's user dictionary. `Err` when MS-IME is not
 /// there to ask (an edition without it, or its COM server unregistered).
 pub fn read_msime() -> Result<Vec<Entry>, String> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // Declare this before the interface so COM stays initialized through Release.
+        let _com = match CoInitializeEx(None, COINIT_APARTMENTTHREADED) {
+            S_OK | S_FALSE => Some(ComInitialization),
+            RPC_E_CHANGED_MODE => None, // this thread already has a COM apartment
+            hr => return Err(format!("CoInitializeEx: {hr:?}")),
+        };
         let clsid = CLSIDFromProgID(w!("MSIME.Japan")).map_err(|e| format!("MSIME.Japan: {e}"))?;
         let dic: IFEDictionary = CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("IFEDictionary: {e}"))?;
@@ -46,7 +60,11 @@ pub fn read_msime() -> Result<Vec<Entry>, String> {
 
 unsafe fn read_all(dic: &IFEDictionary) -> Result<Vec<Entry>, String> {
     // IMEWRD records first, the strings they point at after them
-    let mut buf = vec![0u8; 512 * 1024];
+    const BUF_SIZE: usize = 512 * 1024;
+    const { assert!(align_of::<u64>() >= align_of::<IMEWRD>()) };
+    let mut buf = vec![0u64; BUF_SIZE / size_of::<u64>()];
+    // SAFETY: The backing allocation is aligned and all its bytes are initialized.
+    let buf_bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast(), BUF_SIZE) };
     let mut out = Vec::new();
     let mut n = 0u32;
     let vt = dic.vtable();
@@ -60,8 +78,8 @@ unsafe fn read_all(dic: &IFEDictionary) -> Result<Vec<Entry>, String> {
             IFED_POS_ALL,
             IFED_SELECT_ALL,
             IFED_REG_USER,
-            buf.as_mut_ptr(),
-            buf.len() as u32,
+            buf_bytes.as_mut_ptr(),
+            BUF_SIZE as u32,
             &mut n,
         )
     };
@@ -72,11 +90,18 @@ unsafe fn read_all(dic: &IFEDictionary) -> Result<Vec<Entry>, String> {
         if hr.is_err() {
             return Err(format!("GetWords: {hr:?}"));
         }
-        let words = buf.as_ptr() as *const IMEWRD;
+        if (n as usize)
+            .checked_mul(size_of::<IMEWRD>())
+            .is_none_or(|size| size > buf_bytes.len())
+        {
+            return Err(format!("GetWords returned an invalid record count: {n}"));
+        }
+        let words = buf_bytes.as_ptr().cast::<IMEWRD>();
         for i in 0..n as usize {
-            let w = unsafe { std::ptr::read_unaligned(words.add(i)) };
-            let reading = super::word::normalize_reading(&unsafe { wide(w.pwchReading.0) });
-            let surface = unsafe { wide(w.pwchDisplay.0) }.trim().to_string();
+            // SAFETY: The aligned buffer has room for all n records.
+            let w = unsafe { words.add(i).read() };
+            let reading = super::word::normalize_reading(&wide(buf_bytes, w.pwchReading.0)?);
+            let surface = wide(buf_bytes, w.pwchDisplay.0)?.trim().to_string();
             if usable(&reading, &surface) {
                 out.push(Entry {
                     reading,
@@ -89,19 +114,35 @@ unsafe fn read_all(dic: &IFEDictionary) -> Result<Vec<Entry>, String> {
             return Ok(out);
         }
         n = 0;
-        hr = unsafe { (vt.NextWords)(dic.as_raw(), buf.as_mut_ptr(), buf.len() as u32, &mut n) };
+        hr = unsafe {
+            (vt.NextWords)(
+                dic.as_raw(),
+                buf_bytes.as_mut_ptr(),
+                BUF_SIZE as u32,
+                &mut n,
+            )
+        };
     }
 }
 
-unsafe fn wide(p: *const u16) -> String {
+fn wide(buf: &[u8], p: *const u16) -> Result<String, String> {
     if p.is_null() {
-        return String::new();
+        return Ok(String::new());
     }
-    let mut len = 0;
-    while unsafe { *p.add(len) } != 0 {
-        len += 1;
+    let offset = p.addr().checked_sub(buf.as_ptr().addr());
+    let bytes = offset
+        .filter(|&offset| offset < buf.len() && p.is_aligned())
+        .and_then(|offset| buf.get(offset..))
+        .ok_or("GetWords returned a string pointer outside the buffer or misaligned")?;
+    let mut units = Vec::new();
+    for pair in bytes.chunks_exact(2) {
+        let unit = u16::from_le_bytes([pair[0], pair[1]]);
+        if unit == 0 {
+            return Ok(String::from_utf16_lossy(&units));
+        }
+        units.push(unit);
     }
-    String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+    Err("GetWords returned an unterminated string".into())
 }
 
 /// A file's text whatever it was saved as: UTF-16 (MS-IME's export), UTF-8,
@@ -125,7 +166,7 @@ pub fn decode(bytes: &[u8]) -> String {
         [0xfe, 0xff, rest @ ..] => utf16(rest, false),
         [0xef, 0xbb, 0xbf, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
         // UTF-16 without a mark: every other byte of ASCII text is zero
-        b if b.len() >= 4 && b[1] == 0 && b[3] == 0 => utf16(b, true),
+        b if b.len() >= 4 && b.len() % 2 == 0 && b[1] == 0 && b[3] == 0 => utf16(b, true),
         b => match std::str::from_utf8(b) {
             Ok(s) => s.to_string(),
             Err(_) => sjis(b),
@@ -134,11 +175,20 @@ pub fn decode(bytes: &[u8]) -> String {
 }
 
 fn sjis(b: &[u8]) -> String {
+    if b.len() > i32::MAX as usize {
+        return String::new();
+    }
     unsafe {
         let n = MultiByteToWideChar(932, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, None);
-        let mut out = vec![0u16; n.max(0) as usize];
+        if n <= 0 {
+            return String::new();
+        }
+        let mut out = vec![0u16; n as usize];
         let got = MultiByteToWideChar(932, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), b, Some(&mut out));
-        String::from_utf16_lossy(&out[..got.max(0) as usize])
+        if got <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&out[..got as usize])
     }
 }
 
@@ -182,6 +232,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_word_pointer_must_reference_an_aligned_terminated_string_in_the_buffer() {
+        let data = [0x3042u16, 0, 0x3044];
+        let ptr = data.as_ptr();
+        let bytes =
+            unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), std::mem::size_of_val(&data)) };
+        assert_eq!(wide(bytes, ptr).unwrap(), "あ");
+        assert!(wide(bytes, ptr.wrapping_add(2)).is_err());
+        assert!(wide(bytes, ptr.wrapping_add(3)).is_err());
+        assert!(wide(bytes, bytes.as_ptr().wrapping_add(1).cast()).is_err());
+    }
+
+    #[test]
     fn an_msime_export_is_read_from_utf16() {
         let text = "!Microsoft IME Dictionary Tool\r\n!Version:\r\n\r\nかぶ\t株式会社\t短縮よみ\r\nカルカン\tkarukan\t名詞\r\n";
         let mut bytes = vec![0xff, 0xfe];
@@ -218,6 +280,7 @@ mod tests {
         let got = parse(&decode(&[0x82, 0xa0, b'\t', 0x88, 0x9f]));
         assert_eq!(got[0].reading, "あ");
         assert_eq!(got[0].surface, "亜");
+        assert_eq!(decode(b"a\0b\0c"), "a\0b\0c");
     }
 
     /// The words of this machine's MS-IME, counted and checked for shape

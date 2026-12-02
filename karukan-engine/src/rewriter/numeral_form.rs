@@ -162,7 +162,7 @@ fn section_value(chars: &[char]) -> Option<u64> {
     if chars.iter().all(|&c| KANJI_DIGIT.contains(c)) {
         return chars.iter().try_fold(0u64, |v, &c| {
             let d = KANJI_DIGIT.chars().position(|k| k == c)? as u64;
-            Some(v * 10 + d)
+            v.checked_mul(10)?.checked_add(d)
         });
     }
     let mut total = 0u64;
@@ -184,11 +184,12 @@ fn section_value(chars: &[char]) -> Option<u64> {
             if unit >= last_unit {
                 return None; // 十十, 十百
             }
-            total += digit.take().unwrap_or(1) * unit;
+            let term = digit.take().unwrap_or(1).checked_mul(unit)?;
+            total = total.checked_add(term)?;
             last_unit = unit;
         }
     }
-    Some(total + digit.unwrap_or(0))
+    total.checked_add(digit.unwrap_or(0))
 }
 
 /// A run of kanji numerals in digits, 万億兆 kept as written (五百万 →
@@ -214,6 +215,7 @@ fn kanji_to_digits(run: &[char]) -> Option<String> {
 /// A run of digits (万億兆 between them kept) in kanji: positional, but a
 /// year of four digits digit by digit (2026年 → 二〇二六年).
 fn digits_to_kanji(run: &[char], year: bool) -> Option<String> {
+    let is_four_digit_year = year && run.len() == 4 && !run.iter().any(|&c| BIG_UNIT.contains(c));
     let mut out = String::new();
     let mut section = String::new();
     let flush = |section: &mut String, out: &mut String| -> Option<()> {
@@ -221,7 +223,7 @@ fn digits_to_kanji(run: &[char], year: bool) -> Option<String> {
             return None;
         }
         let half = to_half_width(section);
-        out.push_str(&if year && half.len() == 4 {
+        out.push_str(&if is_four_digit_year && half.len() == 4 {
             to_kanji_digits(&half)
         } else {
             to_kanji(&half, false)?
@@ -491,8 +493,12 @@ mod tests {
         assert_eq!(k("2回目").as_deref(), Some("二回目"));
         assert_eq!(k("3つ").as_deref(), Some("三つ"));
         assert_eq!(k("500万円").as_deref(), Some("五百万円"));
+        assert_eq!(k("1000万年").as_deref(), Some("千万年"));
         assert_eq!(k("2026年").as_deref(), Some("二〇二六年"));
         assert_eq!(k("18時").as_deref(), Some("十八時"));
+        // huge kanji digit section returns None cleanly instead of overflowing u64
+        let twenty_one: Vec<char> = std::iter::repeat_n('九', 21).collect();
+        assert_eq!(section_value(&twenty_one), None);
         // part of a longer figure: no kanji form
         assert_eq!(other("10:30"), None);
         assert_eq!(other("16兆2,343億円"), None);

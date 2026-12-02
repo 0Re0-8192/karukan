@@ -32,6 +32,8 @@ pub struct ImServer {
     initialized: bool,
 }
 
+static SAVING_LEARNING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 impl Default for ImServer {
     fn default() -> Self {
         Self::new()
@@ -56,6 +58,7 @@ impl ImServer {
 
     /// Save the learning cache (called on EOF/shutdown).
     pub fn save_learning(&mut self) {
+        let _guard = SAVING_LEARNING.lock().unwrap_or_else(|e| e.into_inner());
         self.engine.save_learning();
     }
 
@@ -129,7 +132,7 @@ impl ImServer {
                 Ok(json!({}))
             }
             "save_learning" => {
-                self.engine.save_learning();
+                self.save_learning();
                 Ok(json!({}))
             }
             "status" => {

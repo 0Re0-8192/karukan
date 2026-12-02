@@ -15,9 +15,8 @@
 //! exits once its last client is gone.
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::io::FromRawHandle;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -46,9 +45,8 @@ use super::ImServer;
 /// How often a connection's learning cache is saved while it stays open.
 const SAVE_EVERY: Duration = Duration::from_secs(60);
 
-/// Learning-cache saves one at a time: they merge with the file through a temp
-/// file named after the process, which every connection here shares.
-static SAVING: Mutex<()> = Mutex::new(());
+/// Maximum size of one JSON-RPC line accepted from a pipe client (1 MiB).
+const MAX_LINE_BYTES: usize = 1024 * 1024;
 
 /// The current user's SID as a string (`S-1-5-21-…`).
 pub fn current_user_sid() -> anyhow::Result<String> {
@@ -57,12 +55,12 @@ pub fn current_user_sid() -> anyhow::Result<String> {
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
         let mut len = 0u32;
         let _ = GetTokenInformation(token, TokenUser, None, 0, &mut len);
-        let mut buf = vec![0u8; len as usize];
+        let mut buf = vec![0u64; (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1)];
         let got = GetTokenInformation(
             token,
             TokenUser,
             Some(buf.as_mut_ptr().cast()),
-            len,
+            (buf.len() * std::mem::size_of::<u64>()) as u32,
             &mut len,
         );
         let _ = CloseHandle(token);
@@ -83,15 +81,30 @@ struct Security {
 
 impl Security {
     fn for_current_user() -> anyhow::Result<Self> {
-        let sddl = format!("D:P(A;;GA;;;{})(A;;GA;;;SY)", current_user_sid()?);
+        let sid = current_user_sid()?;
+        let with_ml = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)S:(ML;;NW;;;ME)");
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        unsafe {
+        let res = unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                &HSTRING::from(sddl),
+                &HSTRING::from(&with_ml),
                 SDDL_REVISION_1,
                 &mut sd,
                 None,
-            )?;
+            )
+        };
+        if let Err(e) = res {
+            tracing::debug!(
+                "pipe SDDL with mandatory label failed ({e}); falling back to DACL-only"
+            );
+            let dacl_only = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)");
+            unsafe {
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    &HSTRING::from(&dacl_only),
+                    SDDL_REVISION_1,
+                    &mut sd,
+                    None,
+                )?;
+            }
         }
         Ok(Self { sd })
     }
@@ -147,6 +160,18 @@ fn create_instance(path: &HSTRING, sec: &Security, first: bool) -> anyhow::Resul
     Ok(Instance::Created(h))
 }
 
+struct ActiveGuard(Arc<Mutex<(usize, Option<Instant>)>>);
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.0 = state.0.saturating_sub(1);
+        if state.0 == 0 {
+            state.1 = Some(Instant::now());
+        }
+    }
+}
+
 /// Serve `\\.\pipe\<name>` until no client has been connected for `idle_exit`.
 /// Returns at once when another server already serves the name (two apps
 /// started one at the same moment).
@@ -194,18 +219,14 @@ pub fn serve(name: &str, idle_exit: Duration) -> anyhow::Result<()> {
         }
     });
 
-    let active = Arc::new(AtomicUsize::new(0));
-    let idle_since = Arc::new(Mutex::new(Some(Instant::now())));
+    let state = Arc::new(Mutex::new((0usize, Some(Instant::now()))));
     {
-        let active = active.clone();
-        let idle_since = idle_since.clone();
+        let state = state.clone();
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(Duration::from_secs(1));
-                let idle = *idle_since.lock().unwrap_or_else(|e| e.into_inner());
-                if active.load(Ordering::SeqCst) == 0
-                    && idle.is_some_and(|t| t.elapsed() >= idle_exit)
-                {
+                let (active, idle) = *state.lock().unwrap_or_else(|e| e.into_inner());
+                if active == 0 && idle.is_some_and(|t| t.elapsed() >= idle_exit) {
                     tracing::info!("no client for {idle_exit:?}; exiting");
                     std::process::exit(0);
                 }
@@ -217,10 +238,27 @@ pub fn serve(name: &str, idle_exit: Duration) -> anyhow::Result<()> {
     loop {
         let h = match next.take() {
             Some(h) => h,
-            None => match create_instance(&path, &sec, false)? {
-                Instance::Created(h) => h,
-                Instance::Taken => unreachable!("only the first instance can be taken"),
-            },
+            None => {
+                let mut attempts = 0usize;
+                loop {
+                    match create_instance(&path, &sec, false) {
+                        Ok(Instance::Created(h)) => break h,
+                        Ok(Instance::Taken) => {
+                            unreachable!("only the first instance can be taken")
+                        }
+                        Err(e) => {
+                            attempts += 1;
+                            if attempts >= 5 {
+                                return Err(e);
+                            }
+                            tracing::warn!(
+                                "CreateNamedPipeW transient error (attempt {attempts}): {e:#}"
+                            );
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            }
         };
         if let Err(e) = unsafe { ConnectNamedPipe(h, None) }
             && e.code() != ERROR_PIPE_CONNECTED.to_hresult()
@@ -233,17 +271,17 @@ pub fn serve(name: &str, idle_exit: Duration) -> anyhow::Result<()> {
             next = Some(h);
             continue;
         }
-        active.fetch_add(1, Ordering::SeqCst);
-        *idle_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            s.0 += 1;
+            s.1 = None;
+        }
         let file = unsafe { File::from_raw_handle(h.0) };
-        let active = active.clone();
-        let idle_since = idle_since.clone();
+        let state = state.clone();
         std::thread::spawn(move || {
+            let _guard = ActiveGuard(state);
             if let Err(e) = serve_one(file) {
                 tracing::warn!("connection ended: {e:#}");
-            }
-            if active.fetch_sub(1, Ordering::SeqCst) == 1 {
-                *idle_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
             }
         });
     }
@@ -252,11 +290,25 @@ pub fn serve(name: &str, idle_exit: Duration) -> anyhow::Result<()> {
 /// One app's connection: its own engine, for as long as the app keeps the pipe open.
 fn serve_one(file: File) -> anyhow::Result<()> {
     let mut writer = file.try_clone()?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file);
     let mut server = ImServer::new();
     let mut last_save = Instant::now();
-    for line in reader.lines() {
-        let Ok(line) = line else { break };
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let Ok(n) = (&mut reader)
+            .take((MAX_LINE_BYTES + 1) as u64)
+            .read_line(&mut line)
+        else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if n > MAX_LINE_BYTES {
+            tracing::warn!("closing pipe connection: line exceeded {MAX_LINE_BYTES} bytes");
+            break;
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -271,12 +323,10 @@ fn serve_one(file: File) -> anyhow::Result<()> {
         // (after the reply, so the key is not kept waiting; a no-op when clean).
         if last_save.elapsed() >= SAVE_EVERY {
             last_save = Instant::now();
-            let _one_at_a_time = SAVING.lock().unwrap_or_else(|e| e.into_inner());
             server.save_learning();
         }
     }
     // the app is gone: what it learned is merged into the file
-    let _one_at_a_time = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     server.save_learning();
     Ok(())
 }

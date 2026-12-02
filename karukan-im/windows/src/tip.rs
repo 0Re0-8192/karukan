@@ -197,11 +197,14 @@ fn data_stamp() -> Option<std::time::SystemTime> {
 }
 
 fn server_exe(dir: &std::path::Path) -> PathBuf {
-    // KARUKAN_IMSERVER overrides the server path (used by the tests).
-    match std::env::var_os("KARUKAN_IMSERVER") {
-        Some(p) => PathBuf::from(p),
-        None => dir.join("karukan-imserver.exe"),
+    // KARUKAN_IMSERVER overrides the server path (used by the tests),
+    // but must be ignored in elevated processes.
+    if !crate::shared::is_elevated_or_high_il()
+        && let Some(p) = std::env::var_os("KARUKAN_IMSERVER")
+    {
+        return PathBuf::from(p);
     }
+    dir.join("karukan-imserver.exe")
 }
 
 fn server_envs(dir: &std::path::Path) -> Vec<(String, String)> {
@@ -221,6 +224,9 @@ fn server_envs(dir: &std::path::Path) -> Vec<(String, String)> {
 /// get private ones unless they ask (`KARUKAN_SHARED=1`, or `auto` to decide by
 /// this process's integrity level like an installed one).
 fn use_shared() -> bool {
+    if crate::shared::is_elevated_or_high_il() {
+        return crate::shared::eligible();
+    }
     if std::env::var_os("KARUKAN_IMSERVER").is_some() {
         // "auto": decide as an installed text service would (the medium-integrity test)
         return match std::env::var("KARUKAN_SHARED").as_deref() {
@@ -370,7 +376,7 @@ fn spawn_engine() -> Option<EngineClient> {
 }
 
 /// A panic must never unwind into the host application.
-fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
+pub(crate) fn guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(v) => v,
         Err(_) => {
@@ -425,7 +431,8 @@ fn utf16_offset(text: &str, scalar_off: usize) -> i32 {
     ITfTextInputProcessorEx,
     ITfKeyEventSink,
     ITfCompositionSink,
-    ITfDisplayAttributeProvider
+    ITfDisplayAttributeProvider,
+    Agile = false
 )]
 pub struct TextService {
     state: Rc<RefCell<State>>,
@@ -496,7 +503,7 @@ fn newer_impl() -> Option<PathBuf> {
         .map(|e| e.path())
         .filter_map(|p| {
             let n = p.file_name()?.to_string_lossy().to_ascii_lowercase();
-            (n.starts_with(PREFIX) && n.ends_with(".dll")).then_some((n, p))
+            (n.starts_with(PREFIX) && n.ends_with(".dll") && p.is_file()).then_some((n, p))
         })
         .max_by(|a, b| a.0.cmp(&b.0))?;
     (newest.0 > own).then_some(newest.1)
@@ -507,7 +514,7 @@ fn create_text_service(path: &std::path::Path) -> Result<ITfTextInputProcessorEx
     use std::os::windows::ffi::OsStrExt;
     use windows::Win32::System::Com::IClassFactory;
     use windows::Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     };
     type GetClassObject = unsafe extern "system" fn(
         *const GUID,
@@ -520,7 +527,7 @@ fn create_text_service(path: &std::path::Path) -> Result<ITfTextInputProcessorEx
         let m = LoadLibraryExW(
             windows::core::PCWSTR(w.as_ptr()),
             None,
-            LOAD_WITH_ALTERED_SEARCH_PATH,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
         )?;
         let f = GetProcAddress(m, windows::core::s!("DllGetClassObject")).ok_or(E_FAIL)?;
         let get: GetClassObject = std::mem::transmute(f);
@@ -550,7 +557,7 @@ fn pass_open_state(path: &std::path::Path, open: bool) {
 
 // ---------------------------------------------------------------- edit session
 
-#[implement(ITfEditSession)]
+#[implement(ITfEditSession, Agile = false)]
 struct ApplySession {
     state: Rc<RefCell<State>>,
     ctx: ITfContext,
@@ -680,7 +687,7 @@ fn set_selection_at_end(ec: u32, ctx: &ITfContext, range: &ITfRange) -> Result<(
 }
 
 unsafe fn set_selection(ec: u32, ctx: &ITfContext, r: ITfRange) -> Result<()> {
-    let sel = TF_SELECTION {
+    let mut sel = TF_SELECTION {
         range: ManuallyDrop::new(Some(r)),
         style: TF_SELECTIONSTYLE {
             ase: TF_AE_NONE,
@@ -688,7 +695,9 @@ unsafe fn set_selection(ec: u32, ctx: &ITfContext, r: ITfRange) -> Result<()> {
         },
     };
 
-    unsafe { ctx.SetSelection(ec, &[sel]) }
+    let res = unsafe { ctx.SetSelection(ec, std::slice::from_ref(&sel)) };
+    unsafe { ManuallyDrop::drop(&mut sel.range) };
+    res
 }
 
 fn sub_range(ec: u32, range: &ITfRange, start: i32, end: i32) -> Result<ITfRange> {
@@ -1062,7 +1071,7 @@ fn pick_candidate(state: &Rc<RefCell<State>>, sink: &ITfCompositionSink, index: 
 }
 
 /// Sets the caret again, alone (see `update_preedit`).
-#[implement(ITfEditSession)]
+#[implement(ITfEditSession, Agile = false)]
 struct CaretSession {
     state: Rc<RefCell<State>>,
     ctx: ITfContext,
@@ -1401,7 +1410,7 @@ impl TextService_Impl {
                 let Some((key, _)) = keymap::translate(vk, lparam.0) else {
                     return has_preedit; // unknown key mid-composition: swallow
                 };
-                if key.mods.alt {
+                if key.mods.alt || key.mods.super_key {
                     return false;
                 }
                 let special = keymap::special_keysym(vk).is_some();
@@ -1503,7 +1512,7 @@ impl TextService_Impl {
         let Some((key, _)) = keymap::translate(vk, lparam.0) else {
             return has_preedit;
         };
-        if key.mods.alt {
+        if key.mods.alt || key.mods.super_key {
             return false;
         }
         if has_preedit {
@@ -1521,14 +1530,16 @@ impl TextService_Impl {
 
 impl ITfTextInputProcessor_Impl for TextService_Impl {
     fn Activate(&self, ptim: Ref<ITfThreadMgr>, tid: u32) -> Result<()> {
-        self.activate(ptim.as_ref(), tid)
+        guard(Err(E_FAIL.into()), || self.activate(ptim.as_ref(), tid))
     }
     fn Deactivate(&self) -> Result<()> {
-        if let Some(d) = self.delegate.borrow_mut().take() {
-            return unsafe { d.Deactivate() };
-        }
-        self.teardown();
-        Ok(())
+        guard(Ok(()), || {
+            if let Some(d) = self.delegate.borrow_mut().take() {
+                return unsafe { d.Deactivate() };
+            }
+            self.teardown();
+            Ok(())
+        })
     }
 }
 
@@ -1537,20 +1548,20 @@ impl TextService_Impl {
     /// connection, the taskbar button, the candidate window.
     fn teardown(&self) {
         guard((), || self.flush());
-        let tm = self.state.borrow().thread_mgr.clone();
-        let tid = self.state.borrow().tid;
+        let (tm, tid, mode_button) = {
+            let mut st = self.state.borrow_mut();
+            st.composition = None;
+            st.context = None;
+            st.has_preedit = false;
+            st.engine = None; // closes stdin: the server saves its learning cache
+            (st.thread_mgr.take(), st.tid, st.mode_button.take())
+        };
         if let Some(tm) = tm
             && let Ok(ksm) = tm.cast::<ITfKeystrokeMgr>()
         {
             let _ = unsafe { ksm.UnadviseKeyEventSink(tid) };
         }
-        let mut st = self.state.borrow_mut();
-        st.composition = None;
-        st.context = None;
-        st.has_preedit = false;
-        st.thread_mgr = None;
-        st.engine = None; // closes stdin: the server saves its learning cache
-        if let Some((button, mgr)) = st.mode_button.take() {
+        if let Some((button, mgr)) = mode_button {
             let button_if: ITfLangBarItemButton = button.to_interface();
             if let Ok(item) = button_if.cast::<ITfLangBarItem>() {
                 let _ = unsafe { mgr.RemoveItem(&item) };
@@ -1563,11 +1574,13 @@ impl TextService_Impl {
 
 impl ITfTextInputProcessorEx_Impl for TextService_Impl {
     fn ActivateEx(&self, ptim: Ref<ITfThreadMgr>, tid: u32, flags: u32) -> Result<()> {
-        if let Some(d) = self.delegate.borrow_mut().take() {
-            let _ = unsafe { d.Deactivate() };
-        }
-        self.flags.set(flags);
-        self.activate(ptim.as_ref(), tid)
+        guard(Err(E_FAIL.into()), || {
+            if let Some(d) = self.delegate.borrow_mut().take() {
+                let _ = unsafe { d.Deactivate() };
+            }
+            self.flags.set(flags);
+            self.activate(ptim.as_ref(), tid)
+        })
     }
 }
 
@@ -1607,26 +1620,32 @@ impl ITfCompositionSink_Impl for TextService_Impl {
         _ecwrite: u32,
         _pcomposition: Ref<ITfComposition>,
     ) -> Result<()> {
-        let mut st = self.state.borrow_mut();
-        st.composition = None;
-        st.has_preedit = false;
-        st.typed.clear();
-        st.aux = None;
-        if let Some(e) = st.engine.as_mut() {
-            e.reset();
-        }
-        cand::hide();
-        Ok(())
+        guard(Ok(()), || {
+            {
+                let mut st = self.state.borrow_mut();
+                st.composition = None;
+                st.has_preedit = false;
+                st.typed.clear();
+                st.aux = None;
+                if let Some(e) = st.engine.as_mut() {
+                    e.reset_nowait();
+                }
+            }
+            cand::hide();
+            Ok(())
+        })
     }
 }
 
 impl ITfDisplayAttributeProvider_Impl for TextService_Impl {
     fn EnumDisplayAttributeInfo(&self) -> Result<IEnumTfDisplayAttributeInfo> {
-        Ok(EnumAttr::new())
+        guard(Err(E_FAIL.into()), || Ok(EnumAttr::new()))
     }
     fn GetDisplayAttributeInfo(&self, guid: *const GUID) -> Result<ITfDisplayAttributeInfo> {
-        let g = unsafe { guid.as_ref() }.ok_or(E_INVALIDARG)?;
-        AttrInfo::lookup(g).ok_or_else(|| E_FAIL.into())
+        guard(Err(E_FAIL.into()), || {
+            let g = unsafe { guid.as_ref() }.ok_or(E_INVALIDARG)?;
+            AttrInfo::lookup(g).ok_or_else(|| E_FAIL.into())
+        })
     }
 }
 

@@ -337,48 +337,62 @@ impl InputMethodEngine {
     /// the right move by the reading-length delta. Boundaries that fall off
     /// the reading are dropped.
     pub(super) fn edit_with_chunk_breaks<R>(&mut self, edit: impl FnOnce(&mut Self) -> R) -> R {
-        if self.chunk_breaks.is_empty() && self.auto_breaks.is_empty() && self.cut_hints.is_empty()
+        let had_baked = self.baked.reading.is_some() || self.baked.skip_learning;
+        let baked_chars = self.baked.chars;
+        let old_cursor = self.input_buf.cursor();
+        let out = if self.chunk_breaks.is_empty()
+            && self.auto_breaks.is_empty()
+            && self.cut_hints.is_empty()
         {
-            return edit(self);
-        }
-        let old_len = self.input_buf.reading().chars().count();
-        let old_pos = self.input_buf.reading_cursor();
-        let out = edit(self);
-        let new_len = self.input_buf.reading().chars().count();
-        let pos = old_pos.min(self.input_buf.reading_cursor());
-        let shift = |b: usize| {
-            if b <= pos {
-                b
-            } else if new_len >= old_len {
-                b + (new_len - old_len)
-            } else {
-                // A deletion can pull a boundary past the edit point; it
-                // stops there rather than moving left of it.
-                b.saturating_sub(old_len - new_len).max(pos)
+            edit(self)
+        } else {
+            let old_len = self.input_buf.reading().chars().count();
+            let old_pos = self.input_buf.reading_cursor();
+            let out = edit(self);
+            let new_len = self.input_buf.reading().chars().count();
+            let pos = old_pos.min(self.input_buf.reading_cursor());
+            let shift = |b: usize| {
+                if b <= pos {
+                    b
+                } else if new_len >= old_len {
+                    b + (new_len - old_len)
+                } else {
+                    // A deletion can pull a boundary past the edit point; it
+                    // stops there rather than moving left of it.
+                    b.saturating_sub(old_len - new_len).max(pos)
+                }
+            };
+            for b in &mut self.chunk_breaks {
+                *b = shift(*b);
             }
+            self.chunk_breaks.retain(|&b| b > 0 && b <= new_len);
+            self.chunk_breaks.dedup();
+            // A kept cut right of the edit was chosen for text that has changed
+            // in front of it: it moves with the text and becomes a hint, which
+            // `place_cuts` takes again where it still ends a chunk that runs over
+            // (the word after it is the same), so an edit converts no window
+            // but the one it overflows.
+            let (kept, right): (Vec<usize>, Vec<usize>) =
+                self.auto_breaks.iter().partition(|&&b| b <= pos);
+            self.auto_breaks = kept;
+            let hints = std::mem::take(&mut self.cut_hints);
+            self.cut_hints = right
+                .into_iter()
+                .chain(hints)
+                .map(shift)
+                .filter(|&b| b > 0 && b <= new_len)
+                .collect();
+            self.cut_hints.sort_unstable();
+            self.cut_hints.dedup();
+            out
         };
-        for b in &mut self.chunk_breaks {
-            *b = shift(*b);
+        if had_baked
+            && (self.input_buf.settled_prefix_len() < baked_chars
+                || old_cursor < baked_chars
+                || self.input_buf.cursor() < baked_chars)
+        {
+            self.baked = Baked::default();
         }
-        self.chunk_breaks.retain(|&b| b > 0 && b <= new_len);
-        self.chunk_breaks.dedup();
-        // A kept cut right of the edit was chosen for text that has changed
-        // in front of it: it moves with the text and becomes a hint, which
-        // `place_cuts` takes again where it still ends a chunk that runs over
-        // (the word after it is the same), so an edit converts no window
-        // but the one it overflows.
-        let (kept, right): (Vec<usize>, Vec<usize>) =
-            self.auto_breaks.iter().partition(|&&b| b <= pos);
-        self.auto_breaks = kept;
-        let hints = std::mem::take(&mut self.cut_hints);
-        self.cut_hints = right
-            .into_iter()
-            .chain(hints)
-            .map(shift)
-            .filter(|&b| b > 0 && b <= new_len)
-            .collect();
-        self.cut_hints.sort_unstable();
-        self.cut_hints.dedup();
         out
     }
 

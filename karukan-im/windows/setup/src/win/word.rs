@@ -20,6 +20,8 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::fs::File;
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -27,8 +29,8 @@ use windows::Win32::Globalization::{LCMAP_FULLWIDTH, LCMAP_HIRAGANA, LCMapString
 use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_GRAYTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
-    CreateFontW, DEFAULT_CHARSET, FF_DONTCARE, FW_NORMAL, GetSysColor, HBRUSH, HDC, HFONT,
-    InvalidateRect, OUT_DEFAULT_PRECIS, SetBkMode, SetTextColor, TRANSPARENT,
+    CreateFontW, DEFAULT_CHARSET, DeleteObject, FF_DONTCARE, FW_NORMAL, GetSysColor, HBRUSH, HDC,
+    HGDIOBJ, InvalidateRect, OUT_DEFAULT_PRECIS, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::Graphics::Gdi::{CreateSolidBrush, SetBkColor};
 use windows::Win32::System::Com::{
@@ -75,6 +77,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::Win32::UI::WindowsAndMessaging::{WM_CTLCOLORBTN, WM_CTLCOLOREDIT};
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
+use super::TempFile;
 use super::msime::{self, Entry, NOUN};
 
 const ID_SURFACE: i32 = 101;
@@ -214,6 +217,17 @@ pub fn update<R>(
     file: &Path,
     f: impl FnOnce(&mut Vec<Entry>) -> (bool, R),
 ) -> std::io::Result<(Vec<Entry>, R)> {
+    let dir = file.parent().ok_or(std::io::ErrorKind::NotFound)?;
+    let state = dir.parent().unwrap_or(dir);
+    std::fs::create_dir_all(state)?;
+    // Serialize the read and rename so two registration windows cannot lose a change.
+    let lock = File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(state.join(".registered.txt.lock"))?;
+    lock.lock()?;
     let mut entries = load(file)?;
     let (changed, r) = f(&mut entries);
     if changed {
@@ -229,24 +243,15 @@ pub fn update<R>(
 pub fn save(file: &Path, entries: &[Entry]) -> std::io::Result<()> {
     let dir = file.parent().ok_or(std::io::ErrorKind::NotFound)?;
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.parent().unwrap_or(dir).join(".registered.txt.tmp");
-    let mut text = String::new();
+    let (tmp, out) = TempFile::create(dir.parent().unwrap_or(dir), ".registered.txt.tmp")?;
+    let mut out = BufWriter::new(out);
     for e in entries {
-        text.push_str(&format!("{}\t{}\t{}\n", e.reading, e.surface, e.rest));
+        writeln!(out, "{}\t{}\t{}", e.reading, e.surface, e.rest)?;
     }
-    std::fs::write(&tmp, text)?;
-    let mut last = Ok(());
-    for _ in 0..10 {
-        last = std::fs::rename(&tmp, file);
-        if last.is_ok() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    if last.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    last
+    out.flush()?;
+    out.get_ref().sync_all()?;
+    drop(out);
+    super::retry_fs(|| std::fs::rename(&tmp.0, file))
 }
 
 /// Add the words of `new` not already in `entries` (same reading and word);
@@ -803,6 +808,10 @@ fn register_and_close(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    std::panic::catch_unwind(|| dispatch_message(hwnd, msg, wp, lp)).unwrap_or(LRESULT(0))
+}
+
+fn dispatch_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COMMAND => {
             let id = (wp.0 & 0xffff) as i32;
@@ -823,7 +832,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             LRESULT(0)
         }
-        WM_NOTIFY => {
+        WM_NOTIFY if lp.0 != 0 => {
             let hdr = unsafe { &*(lp.0 as *const NMHDR) };
             if hdr.idFrom == ID_LIST as usize {
                 match hdr.code {
@@ -976,6 +985,7 @@ pub fn run(install: &Path, reading: &str, surface: &str) -> i32 {
             Some(module.into()),
             None,
         ) else {
+            let _ = DeleteObject(HGDIOBJ(font.0));
             return 2;
         };
         let child = |ex: WINDOW_EX_STYLE,
@@ -1160,7 +1170,11 @@ pub fn run(install: &Path, reading: &str, surface: &str) -> i32 {
         }));
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        let result = loop {
+            let status = GetMessageW(&mut msg, None, 0, 0).0;
+            if status <= 0 {
+                break if status == 0 { 0 } else { 2 };
+            }
             // Ctrl+Z on the list puts back what Delete removed (in a field
             // it stays the field's own undo)
             if msg.message == WM_KEYDOWN
@@ -1177,10 +1191,13 @@ pub fn run(install: &Path, reading: &str, surface: &str) -> i32 {
             }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        };
+        if result != 0 {
+            let _ = DestroyWindow(hwnd);
         }
-        let _: HFONT = font;
+        let _ = DeleteObject(HGDIOBJ(font.0));
+        result
     }
-    0
 }
 
 #[cfg(test)]
@@ -1258,6 +1275,31 @@ mod tests {
         assert!(register(&file, "てすと", "テスト語").is_err());
         drop(lock);
         assert_eq!(std::fs::read(&file).unwrap(), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_save_preserves_the_dictionary_and_cleans_up_its_temp_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = temp("save-failure");
+        let file = registered_file(&dir);
+        register(&file, "かるかん", "karukan").unwrap();
+        let before = std::fs::read(&file).unwrap();
+        let lock = File::options()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .unwrap();
+        assert!(save(&file, &[]).is_err());
+        drop(lock);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
+        assert!(!std::fs::read_dir(dir.join("data")).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".registered.txt.tmp")
+        }));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

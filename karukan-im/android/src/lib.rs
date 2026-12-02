@@ -39,18 +39,22 @@ pub extern "system" fn Java_app_re0_extension_gboard_KarukanNative_init(
     data_dir: JString,
     config_dir: JString,
 ) {
-    let (d, c) = (s(&mut env, &data_dir), s(&mut env, &config_dir));
-    // SAFETY: called once on the IME thread before the engine is used.
-    unsafe {
-        std::env::set_var("KARUKAN_DATA_DIR", d);
-        std::env::set_var("KARUKAN_CONFIG_DIR", c);
-    }
-    let mut g = BRIDGE.lock().unwrap();
-    if g.is_none() {
-        let mut b = Bridge::new(ImBackend::new());
-        b.init();
-        *g = Some(b);
-    }
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let Ok(mut g) = BRIDGE.lock() else {
+            return;
+        };
+        if g.is_none() {
+            let (d, c) = (s(&mut env, &data_dir), s(&mut env, &config_dir));
+            // SAFETY: called once under BRIDGE lock before any background engine thread is spawned.
+            unsafe {
+                std::env::set_var("KARUKAN_DATA_DIR", d);
+                std::env::set_var("KARUKAN_CONFIG_DIR", c);
+            }
+            let mut b = Bridge::new(ImBackend::new());
+            b.init();
+            *g = Some(b);
+        }
+    }));
 }
 
 #[unsafe(no_mangle)]
@@ -155,9 +159,11 @@ pub extern "system" fn Java_app_re0_extension_gboard_KarukanNative_setHybrid(
     _class: JClass,
     on: jni::sys::jboolean,
 ) {
-    if let Ok(mut g) = BRIDGE.lock() {
-        if let Some(b) = g.as_mut() {
-            b.set_hybrid(on != 0);
+    let _ = std::panic::catch_unwind(|| {
+        if let Ok(mut g) = BRIDGE.lock() {
+            if let Some(b) = g.as_mut() {
+                b.set_hybrid(on != 0);
+            }
         }
-    }
+    });
 }

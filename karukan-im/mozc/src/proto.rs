@@ -49,10 +49,13 @@ fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
     }
 }
 
+/// Maximum nesting depth for protobuf groups to prevent stack overflow on malformed input.
+const MAX_DEPTH: usize = 32;
+
 /// Parse all top-level fields. `None` on malformed input.
 pub fn parse(buf: &[u8]) -> Option<Vec<(u32, Val<'_>)>> {
     let mut pos = 0;
-    let out = parse_until(buf, &mut pos, None)?;
+    let (out, _) = parse_until(buf, &mut pos, None, 0)?;
     Some(out)
 }
 
@@ -60,60 +63,60 @@ fn parse_until<'a>(
     buf: &'a [u8],
     pos: &mut usize,
     end_group: Option<u32>,
-) -> Option<Vec<(u32, Val<'a>)>> {
+    depth: usize,
+) -> Option<(Vec<(u32, Val<'a>)>, usize)> {
+    if depth >= MAX_DEPTH {
+        return None;
+    }
     let mut out = Vec::new();
     while *pos < buf.len() {
+        let tag_start = *pos;
         let tag = read_varint(buf, pos)?;
         let field = (tag >> 3) as u32;
         match (tag & 7) as u8 {
             0 => out.push((field, Val::Varint(read_varint(buf, pos)?))),
             1 => {
-                let b = buf.get(*pos..*pos + 8)?;
-                *pos += 8;
+                let end = pos.checked_add(8)?;
+                let b = buf.get(*pos..end)?;
+                *pos = end;
                 out.push((field, Val::Fixed64(u64::from_le_bytes(b.try_into().ok()?))));
             }
             2 => {
-                let n = read_varint(buf, pos)? as usize;
-                let b = buf.get(*pos..pos.checked_add(n)?)?;
-                *pos += n;
+                let n = usize::try_from(read_varint(buf, pos)?).ok()?;
+                let end = pos.checked_add(n)?;
+                let b = buf.get(*pos..end)?;
+                *pos = end;
                 out.push((field, Val::Len(b)));
             }
             3 => {
                 let start = *pos;
                 // Find the matching end tag by parsing the body.
                 let mut p = *pos;
-                parse_until(buf, &mut p, Some(field))?;
-                // `p` is just past the end tag; the body ends before the tag.
-                let end_tag_len = varint_len(((field as u64) << 3) | 4);
-                let body_end = p.checked_sub(end_tag_len)?;
+                let (_, body_end) = parse_until(buf, &mut p, Some(field), depth + 1)?;
                 out.push((field, Val::Group(buf.get(start..body_end)?)));
                 *pos = p;
             }
             4 => {
                 return if end_group == Some(field) {
-                    Some(out)
+                    Some((out, tag_start))
                 } else {
                     None
                 };
             }
             5 => {
-                let b = buf.get(*pos..*pos + 4)?;
-                *pos += 4;
+                let end = pos.checked_add(4)?;
+                let b = buf.get(*pos..end)?;
+                *pos = end;
                 out.push((field, Val::Fixed32(u32::from_le_bytes(b.try_into().ok()?))));
             }
             _ => return None,
         }
     }
-    if end_group.is_some() { None } else { Some(out) }
-}
-
-fn varint_len(mut v: u64) -> usize {
-    let mut n = 1;
-    while v >= 0x80 {
-        v >>= 7;
-        n += 1;
+    if end_group.is_some() {
+        None
+    } else {
+        Some((out, *pos))
     }
-    n
 }
 
 /// First value of `field` (last wins for scalars in protobuf, but our fields are not repeated).
@@ -229,5 +232,11 @@ mod tests {
     fn malformed_is_none() {
         assert!(parse(&[0x0a, 0x05, 1]).is_none());
         assert!(parse(&[0x13]).is_none()); // unterminated group
+    }
+
+    #[test]
+    fn deeply_nested_groups_return_none() {
+        let nested = vec![0x13; 40];
+        assert!(parse(&nested).is_none());
     }
 }

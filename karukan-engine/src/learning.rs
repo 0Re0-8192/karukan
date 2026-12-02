@@ -5,9 +5,12 @@
 //! simple TSV file (`reading\tsurface\tfrequency\tlast_access`).
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, ErrorKind, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A single learned conversion entry.
 #[derive(Debug, Clone)]
@@ -84,7 +87,12 @@ impl LearningCache {
     /// Surfaces longer than `max_surface_chars` are skipped; see
     /// [`LearningConfig::max_surface_chars`] for why.
     pub fn record(&mut self, reading: &str, surface: &str) {
-        if surface.chars().count() > self.max_surface_chars {
+        if reading.is_empty()
+            || surface.is_empty()
+            || reading.chars().any(|c| matches!(c, '\t' | '\n' | '\r'))
+            || surface.chars().any(|c| matches!(c, '\t' | '\n' | '\r'))
+            || surface.chars().count() > self.max_surface_chars
+        {
             return;
         }
         let now = now_unix();
@@ -93,7 +101,7 @@ impl LearningCache {
         let entries = self.entries.entry(reading.to_string()).or_default();
 
         if let Some(entry) = entries.iter_mut().find(|e| e.surface == surface) {
-            entry.frequency += 1;
+            entry.frequency = entry.frequency.saturating_add(1);
             entry.last_access = now;
         } else {
             entries.push(LearningEntry {
@@ -189,10 +197,15 @@ impl LearningCache {
         let reader = std::io::BufReader::new(file);
         let mut cache = Self::new(config);
 
-        for line in reader.lines() {
+        for (idx, line) in reader.lines().enumerate() {
             let line = line?;
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            let line = line.trim_end_matches(['\r', '\n']);
+            let line = if idx == 0 {
+                line.strip_prefix('\u{feff}').unwrap_or(line)
+            } else {
+                line
+            };
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
                 continue;
             }
             let parts: Vec<&str> = line.split('\t').collect();
@@ -201,6 +214,9 @@ impl LearningCache {
             }
             let reading = parts[0];
             let surface = parts[1];
+            if reading.is_empty() || surface.is_empty() {
+                continue;
+            }
             let frequency: u32 = match parts[2].parse() {
                 Ok(v) => v,
                 Err(_) => continue,
@@ -210,15 +226,17 @@ impl LearningCache {
                 Err(_) => continue,
             };
 
-            cache
-                .entries
-                .entry(reading.to_string())
-                .or_default()
-                .push(LearningEntry {
+            let list = cache.entries.entry(reading.to_string()).or_default();
+            if let Some(existing) = list.iter_mut().find(|e| e.surface == surface) {
+                existing.frequency = existing.frequency.saturating_add(frequency);
+                existing.last_access = existing.last_access.max(last_access);
+            } else {
+                list.push(LearningEntry {
                     surface: surface.to_string(),
                     frequency,
                     last_access,
                 });
+            }
         }
 
         // Not dirty — just loaded from disk
@@ -233,38 +251,57 @@ impl LearningCache {
     /// since this one loaded survive, and the file is replaced atomically so a
     /// crash mid-write cannot leave it truncated.
     pub fn save(&mut self, path: &Path) -> anyhow::Result<()> {
-        self.merge_from_disk(path);
+        self.merge_from_disk(path)?;
         self.evict();
 
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             std::fs::create_dir_all(parent)?;
         }
 
         let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
-        tmp_name.push(format!(".{}.tmp", std::process::id()));
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
         let tmp = path.with_file_name(tmp_name);
-        let file = std::fs::File::create(&tmp)?;
-        let mut writer = std::io::BufWriter::new(file);
-        writeln!(writer, "# karukan learning cache v1")?;
+        let write_result = (|| -> anyhow::Result<()> {
+            let file = std::fs::File::create(&tmp)?;
+            let mut writer = std::io::BufWriter::new(file);
+            writeln!(writer, "# karukan learning cache v1")?;
 
-        // Sort readings for deterministic output
-        let mut readings: Vec<&String> = self.entries.keys().collect();
-        readings.sort();
+            // Sort readings for deterministic output
+            let mut readings: Vec<&String> = self.entries.keys().collect();
+            readings.sort();
 
-        for reading in readings {
-            if let Some(entries) = self.entries.get(reading) {
-                for entry in entries {
-                    writeln!(
-                        writer,
-                        "{}\t{}\t{}\t{}",
-                        reading, entry.surface, entry.frequency, entry.last_access
-                    )?;
+            for reading in readings {
+                if reading.chars().any(|c| matches!(c, '\t' | '\n' | '\r')) {
+                    continue;
+                }
+                if let Some(entries) = self.entries.get(reading) {
+                    for entry in entries {
+                        if entry
+                            .surface
+                            .chars()
+                            .any(|c| matches!(c, '\t' | '\n' | '\r'))
+                        {
+                            continue;
+                        }
+                        writeln!(
+                            writer,
+                            "{}\t{}\t{}\t{}",
+                            reading, entry.surface, entry.frequency, entry.last_access
+                        )?;
+                    }
                 }
             }
-        }
 
-        writer.flush()?;
-        drop(writer);
+            writer.flush()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
         // A reader (another server starting up) can hold the file for a moment, which
         // fails the replace on Windows: retry, then overwrite in place as a last resort.
         let mut replaced = false;
@@ -287,13 +324,35 @@ impl LearningCache {
 
     /// Take in the entries of the file at `path` that this cache lacks (and the
     /// larger count / later access of those it has), except the ones removed here.
-    fn merge_from_disk(&mut self, path: &Path) {
+    fn merge_from_disk(&mut self, path: &Path) -> anyhow::Result<()> {
         let config = LearningConfig {
             max_entries: self.max_entries,
             max_surface_chars: self.max_surface_chars,
         };
-        let Ok(disk) = Self::load(path, config) else {
-            return;
+        let mut last_err = None;
+        let mut loaded = None;
+        for attempt in 0..5 {
+            match Self::load(path, config) {
+                Ok(disk) => {
+                    loaded = Some(disk);
+                    break;
+                }
+                Err(err) => {
+                    if let Some(io_err) = err.downcast_ref::<std::io::Error>()
+                        && io_err.kind() == ErrorKind::NotFound
+                    {
+                        return Ok(());
+                    }
+                    last_err = Some(err);
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        let disk = match loaded {
+            Some(disk) => disk,
+            None => return Err(last_err.unwrap()),
         };
         for (reading, theirs) in disk.entries {
             for t in theirs {
@@ -310,6 +369,7 @@ impl LearningCache {
                 }
             }
         }
+        Ok(())
     }
 
     /// Whether there are unsaved changes.
@@ -728,5 +788,28 @@ mod tests {
         let cache = LearningCache::load(file.path(), config_with(100)).unwrap();
         // Only the first valid line should be loaded
         assert_eq!(cache.entry_count(), 1);
+    }
+
+    #[test]
+    fn test_record_ignores_tsv_control_chars_and_load_merges_duplicates() {
+        let mut cache = cache_with(100);
+        cache.record("き\tょう", "今日");
+        cache.record("きょう", "今\n日");
+        assert_eq!(cache.entry_count(), 0);
+
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(
+            file.path(),
+            "\u{feff}きょう\t今日\t2\t100\nきょう\t今日\t3\t200\n",
+        )
+        .unwrap();
+        let loaded = LearningCache::load(file.path(), config_with(100)).unwrap();
+        assert_eq!(loaded.entry_count(), 1);
+        let hits = loaded.lookup("きょう");
+        assert_eq!(hits[0].0, "今日");
+        let entries = &loaded.entries["きょう"];
+        assert_eq!(entries[0].surface, "今日");
+        assert_eq!(entries[0].frequency, 5);
+        assert_eq!(entries[0].last_access, 200);
     }
 }

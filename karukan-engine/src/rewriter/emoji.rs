@@ -64,6 +64,9 @@ const EMOJI_LABEL: &str = "絵文字";
 /// consults the trigger table when the input begins with this char.
 const TRIGGER_PREFIX: char = ':';
 
+/// Upper bound on deduplicated `:trigger` candidates returned per query.
+const MAX_TRIGGER_CANDIDATES: usize = 50;
+
 #[derive(Deserialize)]
 struct EmojiEntry {
     char: String,
@@ -232,14 +235,30 @@ impl Rewriter for EmojiRewriter {
             && !stripped.is_empty()
         {
             let query = stripped.as_bytes();
-            let mut scored: Vec<(MatchScore, &str, &str)> = Vec::new();
-            for (trig, emoji) in &EMOJI_TABLE.triggers {
+            let mut best_per_emoji: HashMap<&str, (MatchScore, usize, &str)> = HashMap::new();
+            for (idx, (trig, emoji)) in EMOJI_TABLE.triggers.iter().enumerate() {
                 if let Some(score) = best_match_score(query, trig.as_bytes()) {
-                    scored.push((score, trig.as_str(), emoji.as_str()));
+                    best_per_emoji
+                        .entry(emoji.as_str())
+                        .and_modify(|cur| {
+                            if (score, idx) < (cur.0, cur.1) {
+                                *cur = (score, idx, trig.as_str());
+                            }
+                        })
+                        .or_insert((score, idx, trig.as_str()));
                 }
             }
-            scored.sort_by_key(|&(score, _, _)| score);
-            for (_, trig, emoji) in scored {
+            let mut scored: Vec<(MatchScore, usize, &str, &str)> = best_per_emoji
+                .into_iter()
+                .map(|(emoji, (score, idx, trig))| (score, idx, trig, emoji))
+                .collect();
+            if scored.len() > MAX_TRIGGER_CANDIDATES {
+                scored
+                    .select_nth_unstable_by_key(MAX_TRIGGER_CANDIDATES, |&(s, idx, _, _)| (s, idx));
+                scored.truncate(MAX_TRIGGER_CANDIDATES);
+            }
+            scored.sort_unstable_by_key(|&(s, idx, _, _)| (s, idx));
+            for (_, _, trig, emoji) in scored {
                 let desc = format_trigger_description(emoji, trig);
                 push_with_desc(emoji, desc, &mut out);
             }
@@ -439,5 +458,12 @@ mod tests {
         let out = texts(&EmojiRewriter::new().rewrite(":smile"));
         let count = out.iter().filter(|t| *t == "😄").count();
         assert_eq!(count, 1, "😄 should appear once, got {:?}", out);
+    }
+
+    #[test]
+    fn short_trigger_caps_at_max_candidates() {
+        let out = EmojiRewriter::new().rewrite(":s");
+        assert!(!out.is_empty());
+        assert!(out.len() <= MAX_TRIGGER_CANDIDATES);
     }
 }

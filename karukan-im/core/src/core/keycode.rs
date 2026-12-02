@@ -266,6 +266,7 @@ impl KeyEvent {
             && self.keysym.is_printable()
             && !self.modifiers.control_key
             && !self.modifiers.alt_key
+            && !self.modifiers.super_key
     }
 
     /// Get the character for this key event if it's a printable press

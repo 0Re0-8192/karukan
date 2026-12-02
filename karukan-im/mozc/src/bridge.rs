@@ -204,7 +204,11 @@ impl<B: Backend> Bridge<B> {
     /// Handle one `Command` (input only) from the IME. `None`: pass it to Mozc.
     pub fn handle(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
         let (raw, inp) = input::decode_command_input(bytes)?;
-        if inp.ty == input::SEND_KEY && !self.active && !self.mozc_active {
+        if inp.ty == input::SEND_KEY
+            && !self.active
+            && !self.mozc_active
+            && !inp.key.as_ref().is_some_and(|k| k.is_release())
+        {
             self.context = Some((
                 inp.preceding.clone().unwrap_or_default(),
                 inp.following.clone().unwrap_or_default(),
@@ -470,7 +474,7 @@ impl<B: Backend> Bridge<B> {
                 if let Some(res) = self.be.call("commit", json!({})) {
                     let (_, text) = self.apply(&res);
                     if !text.is_empty() {
-                        self.pending = Some(text);
+                        self.pending.get_or_insert_with(String::new).push_str(&text);
                         self.be.call("save_learning", json!({}));
                     }
                 }

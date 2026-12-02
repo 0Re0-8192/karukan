@@ -291,7 +291,7 @@ impl Settings {
 
     /// Get the data directory path
     pub fn data_dir() -> Option<PathBuf> {
-        if let Some(d) = std::env::var_os("KARUKAN_DATA_DIR") {
+        if let Some(d) = std::env::var_os("KARUKAN_DATA_DIR").filter(|d| !d.is_empty()) {
             return Some(PathBuf::from(d));
         }
         project_dirs().map(|dirs| dirs.data_dir().to_path_buf())
@@ -299,7 +299,7 @@ impl Settings {
 
     /// Get the configuration directory path
     pub fn config_dir() -> Option<PathBuf> {
-        if let Some(d) = std::env::var_os("KARUKAN_CONFIG_DIR") {
+        if let Some(d) = std::env::var_os("KARUKAN_CONFIG_DIR").filter(|d| !d.is_empty()) {
             return Some(PathBuf::from(d));
         }
         project_dirs().map(|dirs| dirs.config_dir().to_path_buf())
@@ -371,7 +371,8 @@ impl Settings {
     /// Load settings from a specific file, merged on top of defaults.
     pub fn load_from(path: &Path) -> Result<Self> {
         let content = fs::read_to_string(path)?;
-        let settings = parse_with_defaults(&content)?;
+        let content = content.strip_prefix('\u{feff}').unwrap_or(&content);
+        let settings = parse_with_defaults(content)?;
         // Surface broken model entries now, without failing the load: a key
         // that is never used must not cost the rest of the config.
         for key in settings.models.keys() {
@@ -394,7 +395,9 @@ impl Settings {
 
     /// Save settings to a specific file
     pub fn save_to(&self, path: &Path) -> Result<()> {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
             fs::create_dir_all(parent)?;
         }
 
@@ -792,5 +795,14 @@ strategy = "main"
         let path = file.path().to_path_buf();
         let settings = Settings::load_from(&path).unwrap();
         assert_eq!(settings.conversion.strategy, StrategyMode::Main);
+    }
+
+    #[test]
+    fn test_load_from_strips_utf8_bom() {
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all("\u{feff}[conversion]\nnum_candidates = 7\n".as_bytes())
+            .unwrap();
+        let settings = Settings::load_from(file.path()).unwrap();
+        assert_eq!(settings.conversion.num_candidates, 7);
     }
 }

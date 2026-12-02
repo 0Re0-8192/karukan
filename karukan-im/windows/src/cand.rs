@@ -11,16 +11,16 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
-    CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_END_ELLIPSIS, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject,
-    DrawTextW, EndPaint, FF_DONTCARE, FW_NORMAL, FillRect, GetDC, GetMonitorInfoW, GetStockObject,
-    GetTextExtentPoint32W, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
+    CreateCompatibleDC, CreateFontW, DC_BRUSH, DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS,
+    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    FF_DONTCARE, FW_NORMAL, FillRect, GetDC, GetMonitorInfoW, GetStockObject,
+    GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTONEAREST,
     MONITORINFO, MonitorFromPoint, NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, ReleaseDC, RoundRect,
-    SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    SRCCOPY, SelectObject, SetBkMode, SetDCBrushColor, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowRect, HWND_TOPMOST,
     IsWindowVisible, MA_NOACTIVATE, RegisterClassExW, SW_HIDE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
@@ -225,7 +225,7 @@ fn row_at(y: i32) -> Option<usize> {
 }
 
 unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    match msg {
+    crate::tip::guard(LRESULT(0), || match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
         WM_LBUTTONUP => {
             // the window never takes focus, so the app keeps typing into the field
@@ -235,12 +235,15 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let pick = ON_PICK.with(|p| p.borrow_mut().take());
                 if let Some(f) = pick {
                     f(i);
-                    ON_PICK.with(|p| {
-                        let mut slot = p.borrow_mut();
-                        if slot.is_none() {
-                            *slot = Some(f);
-                        }
-                    });
+                    let still_alive = HWND_CAND.with(|h| h.borrow().is_some());
+                    if still_alive {
+                        ON_PICK.with(|p| {
+                            let mut slot = p.borrow_mut();
+                            if slot.is_none() {
+                                *slot = Some(f);
+                            }
+                        });
+                    }
                 }
             }
             LRESULT(0)
@@ -258,14 +261,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
-    }
+    })
 }
 
 unsafe fn fill(hdc: HDC, rect: &RECT, color: u32) {
     unsafe {
-        let b = CreateSolidBrush(COLORREF(color));
+        let b = HBRUSH(GetStockObject(DC_BRUSH).0);
+        let _ = SetDCBrushColor(hdc, COLORREF(color));
         FillRect(hdc, rect, b);
-        let _ = DeleteObject(HGDIOBJ(b.0));
     }
 }
 
@@ -364,20 +367,15 @@ fn draw(mem: HDC, cw: i32, ch: i32) {
                     bottom: top + v.row_h - px(1, v.scale),
                 };
                 if i == v.cursor {
-                    let brush = CreateSolidBrush(COLORREF(pal.sel));
-                    let old_b = SelectObject(mem, HGDIOBJ(brush.0));
+                    let old_b = SelectObject(mem, GetStockObject(DC_BRUSH));
                     let old_p = SelectObject(mem, GetStockObject(NULL_PEN));
+                    let _ = SetDCBrushColor(mem, COLORREF(pal.sel));
                     let r = px(8, v.scale);
                     let _ = RoundRect(mem, band.left, band.top, band.right, band.bottom, r, r);
-                    SelectObject(mem, old_p);
-                    SelectObject(mem, old_b);
-                    let _ = DeleteObject(HGDIOBJ(brush.0));
                     // accent bar
                     let bar_h = (band.bottom - band.top) * 6 / 10;
                     let bar_top = band.top + ((band.bottom - band.top) - bar_h) / 2;
-                    let bar = CreateSolidBrush(COLORREF(pal.accent));
-                    let old_b = SelectObject(mem, HGDIOBJ(bar.0));
-                    let old_p = SelectObject(mem, GetStockObject(NULL_PEN));
+                    let _ = SetDCBrushColor(mem, COLORREF(pal.accent));
                     let bw = px(3, v.scale);
                     let _ = RoundRect(
                         mem,
@@ -390,7 +388,6 @@ fn draw(mem: HDC, cw: i32, ch: i32) {
                     );
                     SelectObject(mem, old_p);
                     SelectObject(mem, old_b);
-                    let _ = DeleteObject(HGDIOBJ(bar.0));
                 }
                 let flags = (DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX).0;
                 let mut num_r = RECT {
@@ -686,7 +683,22 @@ pub fn show(
         LAST_ANCHOR.with(|a| a.set(anchor));
     }
     let anchor = anchor.or_else(|| LAST_ANCHOR.with(|a| a.get()));
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    let mon = anchor.map(|a| unsafe {
+        MonitorFromPoint(
+            POINT {
+                x: a.x,
+                y: a.bottom,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        )
+    });
+    let dpi = mon
+        .and_then(|m| {
+            let (mut dx, mut dy) = (0u32, 0u32);
+            unsafe { GetDpiForMonitor(m, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).ok() }.map(|_| dx)
+        })
+        .unwrap_or_else(|| unsafe { GetDpiForWindow(hwnd) })
+        .max(96);
     let scale = dpi as f32 / 96.0;
 
     let (width, height) = compute(items, cursor, page, total_pages, scale, system_is_dark());
@@ -720,13 +732,15 @@ pub fn show(
             let row_h = VIEW.with(|v| v.borrow().row_h);
             let shown_rows = items.len().min(PAGE_ROWS) as i32;
             let page_height = height + (PAGE_ROWS as i32 - shown_rows) * row_h;
-            let mon = MonitorFromPoint(
-                POINT {
-                    x: a.x,
-                    y: a.bottom,
-                },
-                MONITOR_DEFAULTTONEAREST,
-            );
+            let mon = mon.unwrap_or_else(|| {
+                MonitorFromPoint(
+                    POINT {
+                        x: a.x,
+                        y: a.bottom,
+                    },
+                    MONITOR_DEFAULTTONEAREST,
+                )
+            });
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
@@ -744,6 +758,8 @@ pub fn show(
                 if x + width > work.right {
                     x = (work.right - width).max(work.left);
                 }
+                x = x.max(work.left);
+                y = y.max(work.top);
             }
         }
         VIEW.with(|v| v.borrow_mut().flipped = flipped);
@@ -853,6 +869,18 @@ pub fn is_visible() -> bool {
 }
 
 pub fn destroy() {
+    ON_PICK.with(|p| *p.borrow_mut() = None);
+    VIEW.with(|v| {
+        let mut v = v.borrow_mut();
+        unsafe {
+            if let Some(f) = v.font.take() {
+                let _ = DeleteObject(HGDIOBJ(f as *mut _));
+            }
+            if let Some(f) = v.font_small.take() {
+                let _ = DeleteObject(HGDIOBJ(f as *mut _));
+            }
+        }
+    });
     if let Some(h) = HWND_CAND.with(|h| h.borrow_mut().take()) {
         unsafe {
             let _ = DestroyWindow(h);

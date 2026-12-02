@@ -171,6 +171,9 @@ fn top_k_logits(logits: &[f32], k: usize) -> Vec<(usize, f32)> {
             continue;
         }
         for (offset, &x) in chunk.iter().enumerate() {
+            if x.is_nan() {
+                continue;
+            }
             if top.len() == k && x <= top[k - 1].1 {
                 continue;
             }
@@ -358,6 +361,7 @@ impl LlamaCppModel {
     }
 
     /// Build LlamaContextParams with the threads a conversion now gets
+    #[cfg(test)]
     fn context_params(&self) -> LlamaContextParams {
         self.context_params_with_n_ctx(self.n_ctx)
     }
@@ -470,7 +474,10 @@ impl LlamaCppModel {
         eos_token_id: Option<i32>,
         deadline: Option<Instant>,
     ) -> Result<Vec<LlamaToken>> {
-        if input_tokens.is_empty() || input_tokens.len() + max_new_tokens >= self.n_ctx as usize {
+        if input_tokens.is_empty() || max_new_tokens == 0 {
+            return Ok(input_tokens.to_vec());
+        }
+        if input_tokens.len().saturating_add(max_new_tokens) >= self.n_ctx as usize {
             return self.generate_with_sampler(
                 input_tokens,
                 max_new_tokens,
@@ -680,15 +687,27 @@ impl LlamaCppModel {
         eos_token_id: Option<i32>,
         beam_size: usize,
     ) -> Result<Vec<(Vec<LlamaToken>, f32)>> {
+        if beam_size == 0 || max_new_tokens == 0 || input_tokens.is_empty() {
+            return Ok(Vec::new());
+        }
+        let beam_size = beam_size.min(MAX_BEAM_SIZE);
+        let n_cells = input_tokens
+            .len()
+            .saturating_add(beam_size.saturating_mul(max_new_tokens.saturating_add(1)))
+            .saturating_add(KV_HEADROOM_CELLS)
+            .max(self.n_ctx as usize)
+            .try_into()
+            .unwrap_or(u32::MAX);
         // Set n_batch and n_ubatch large enough to avoid batch splitting
         // which causes "coupled sequences" error
-        let batch_size = input_tokens
+        let batch_cap = input_tokens
             .len()
             .saturating_mul(beam_size)
-            .saturating_add(64)
-            .min(u32::MAX as usize) as u32;
+            .max(beam_size)
+            .saturating_add(64);
+        let batch_size = batch_cap.min(u32::MAX as usize) as u32;
         let mut ctx = self.new_context(
-            self.context_params()
+            self.context_params_with_n_ctx(n_cells)
                 .with_n_seq_max(beam_size.try_into().unwrap_or(32))
                 .with_n_batch(batch_size)
                 .with_n_ubatch(batch_size),
@@ -699,7 +718,7 @@ impl LlamaCppModel {
 
         // Step 1: Process input tokens for ALL sequences in one batch
         // Add each token separately for each sequence (not coupled)
-        let mut batch = LlamaBatch::new(512, 1);
+        let mut batch = LlamaBatch::new(batch_cap, 1);
 
         for (i, token) in input_tokens.iter().enumerate() {
             for seq_id in 0..beam_size as i32 {
@@ -741,7 +760,7 @@ impl LlamaCppModel {
         // is stateless, so one sampler serves every beam.
         let mut sampler = LlamaSampler::greedy();
 
-        for _step in 0..(max_new_tokens - 1) {
+        for _step in 0..max_new_tokens.saturating_sub(1) {
             if beam_finished.iter().all(|&finished| finished) {
                 break;
             }
@@ -1076,23 +1095,25 @@ impl LlamaCppModel {
     }
 
     /// Whether the search can stop: enough beams have finished and none of
-    /// the active ones can still outscore the best finished beam (scores only
-    /// decrease as tokens are appended).
+    /// the active ones can still outscore the `beam_size`-th best finished beam
+    /// (scores only decrease as tokens are appended).
     fn beam_search_converged(
         finished: &[BeamState],
         active: &[BeamState],
         beam_size: usize,
     ) -> bool {
-        if finished.len() < beam_size {
+        if beam_size == 0 || finished.len() < beam_size {
             return false;
         }
-        let best = |beams: &[BeamState]| {
-            beams
-                .iter()
-                .map(|b| b.score)
-                .fold(f32::NEG_INFINITY, f32::max)
-        };
-        best(active) < best(finished)
+        let best_active = active
+            .iter()
+            .map(|b| b.score)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let mut finished_scores: Vec<f32> = finished.iter().map(|b| b.score).collect();
+        let kth_idx = beam_size - 1;
+        let (_, &mut kth_best, _) =
+            finished_scores.select_nth_unstable_by(kth_idx, |a, b| b.total_cmp(a));
+        best_active < kth_best
     }
 
     /// Final candidate list: every beam, best score first, capped at
@@ -1163,15 +1184,25 @@ impl LlamaCppModel {
         mut sampler: LlamaSampler,
         deadline: Option<Instant>,
     ) -> Result<Vec<LlamaToken>> {
+        if input_tokens.is_empty() || max_new_tokens == 0 {
+            return Ok(input_tokens.to_vec());
+        }
         // Size the batch to the prompt instead of inheriting llama.cpp's
         // defaults (n_batch 2048 / n_ubatch 512). The compute buffers are
         // allocated from those numbers on every `new_context`, and a
         // conversion only ever decodes the prompt plus one token at a time —
         // paying for a 512-token ubatch made each conversion allocate (and
         // zero) an order of magnitude more scratch memory than it uses.
+        let need_ctx = input_tokens
+            .len()
+            .saturating_add(max_new_tokens)
+            .saturating_add(KV_HEADROOM_CELLS)
+            .max(self.n_ctx as usize)
+            .try_into()
+            .unwrap_or(u32::MAX);
         let batch_cap = input_tokens.len().max(1) + BATCH_HEADROOM;
         let mut ctx = self.new_context(
-            self.context_params()
+            self.context_params_with_n_ctx(need_ctx)
                 .with_n_batch(batch_cap as u32)
                 .with_n_ubatch(batch_cap as u32),
         )?;
@@ -1808,5 +1839,33 @@ mod kv_reuse_tests {
     fn argmax_token_prefers_the_lower_id_on_a_tie() {
         assert_eq!(argmax_token(&[0.5, 2.0, 2.0, -1.0]), LlamaToken(1));
         assert_eq!(argmax_token(&[3.0]), LlamaToken(0));
+    }
+
+    #[test]
+    fn top_k_logits_skips_nan_and_keeps_descending_order() {
+        let logits = [0.2, f32::NAN, 3.0, 1.5, f32::NAN, 3.0, -2.0];
+        let top = top_k_logits(&logits, 3);
+        assert_eq!(top, vec![(2, 3.0), (5, 3.0), (3, 1.5)]);
+    }
+
+    #[test]
+    fn beam_search_converged_checks_kth_best_finished_beam() {
+        let beam = |score| BeamState {
+            tokens: vec![LlamaToken(1)],
+            score,
+        };
+        let finished = vec![beam(-1.0), beam(-5.0), beam(-10.0)];
+        // Active beam (-2.0) can still displace 2nd/3rd finished beams even though < -1.0.
+        assert!(!LlamaCppModel::beam_search_converged(
+            &finished,
+            &[beam(-2.0)],
+            3
+        ));
+        // Strictly worse than the 3rd-best finished beam (-10.0): converged.
+        assert!(LlamaCppModel::beam_search_converged(
+            &finished,
+            &[beam(-10.5)],
+            3
+        ));
     }
 }

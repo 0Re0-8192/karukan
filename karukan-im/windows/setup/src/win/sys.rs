@@ -1,19 +1,26 @@
 //! The Win32 side: dialogs, the folder picker, the registry, regsvr32 (elevated) and the input list.
+use std::ffi::OsString;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Result, bail};
-use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HWND};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_CANCELLED, FILETIME, FreeLibrary, HANDLE, HMODULE, HWND, WAIT_OBJECT_0,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE,
     REG_SZ, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegGetValueW,
     RegSetValueExW,
 };
+use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetSystemTimeAsFileTime};
 use windows::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Controls::{
     TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDCBF_CANCEL_BUTTON, TDF_ALLOW_DIALOG_CANCELLATION,
@@ -34,6 +41,60 @@ const APP_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\karu
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn system_exe(name: &str) -> Result<PathBuf> {
+    let mut buf = [0u16; 260];
+    let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+    if len == 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let units = if len < buf.len() {
+        buf[..len].to_vec()
+    } else {
+        let mut buf = vec![0; len];
+        let len = unsafe { GetSystemDirectoryW(Some(&mut buf)) } as usize;
+        if len == 0 || len >= buf.len() {
+            bail!("GetSystemDirectoryW failed to return the system directory");
+        }
+        buf.truncate(len);
+        buf
+    };
+    let dir = PathBuf::from(OsString::from_wide(&units));
+    if !dir.is_absolute() {
+        bail!("GetSystemDirectoryW returned a relative path");
+    }
+    Ok(dir.join(name))
+}
+
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+struct RegistryKey(HKEY);
+
+impl Drop for RegistryKey {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = RegCloseKey(self.0);
+        }
+    }
+}
+
+struct Library(HMODULE);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = FreeLibrary(self.0);
+        }
+    }
 }
 
 pub fn message(title: &str, text: &str, error: bool) {
@@ -215,6 +276,7 @@ pub fn write_app_entry(dir: &Path, version: &str, size_kb: u64) -> Result<()> {
         )
     };
     created.ok()?;
+    let key = RegistryKey(key);
     let exe = dir.join("karukan-setup.exe");
     let strings = [
         ("DisplayName", "karukan".to_string()),
@@ -227,35 +289,29 @@ pub fn write_app_entry(dir: &Path, version: &str, size_kb: u64) -> Result<()> {
         ),
         ("DisplayIcon", exe.display().to_string()),
     ];
-    let result = (|| -> Result<()> {
-        for (name, v) in &strings {
-            let (n, v) = (wide(name), wide(v));
-            let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
-            unsafe { RegSetValueExW(key, PCWSTR(n.as_ptr()), None, REG_SZ, Some(bytes)).ok()? };
-        }
-        for (name, v) in [
-            ("NoModify", 1u32),
-            ("NoRepair", 1),
-            ("EstimatedSize", size_kb.min(u32::MAX as u64) as u32),
-        ] {
-            let n = wide(name);
-            unsafe {
-                RegSetValueExW(
-                    key,
-                    PCWSTR(n.as_ptr()),
-                    None,
-                    REG_DWORD,
-                    Some(&v.to_le_bytes()),
-                )
-                .ok()?
-            };
-        }
-        Ok(())
-    })();
-    unsafe {
-        let _ = RegCloseKey(key);
+    for (name, v) in &strings {
+        let (n, v) = (wide(name), wide(v));
+        let bytes = unsafe { std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2) };
+        unsafe { RegSetValueExW(key.0, PCWSTR(n.as_ptr()), None, REG_SZ, Some(bytes)).ok()? };
     }
-    result
+    for (name, v) in [
+        ("NoModify", 1u32),
+        ("NoRepair", 1),
+        ("EstimatedSize", size_kb.min(u32::MAX as u64) as u32),
+    ] {
+        let n = wide(name);
+        unsafe {
+            RegSetValueExW(
+                key.0,
+                PCWSTR(n.as_ptr()),
+                None,
+                REG_DWORD,
+                Some(&v.to_le_bytes()),
+            )
+            .ok()?
+        };
+    }
+    Ok(())
 }
 
 pub fn delete_app_entry() {
@@ -267,16 +323,17 @@ pub fn delete_app_entry() {
 
 /// regsvr32 [/u] /s DLL with the admin prompt (the only step that needs admin).
 pub fn regsvr32(dll: &Path, unregister: bool) -> Result<()> {
+    let exe = system_exe("regsvr32.exe")?;
     if unsafe { IsUserAnAdmin() }.as_bool() {
         // already elevated (an admin shell, ssh): no prompt to show
         let mut args = vec![];
         if unregister {
-            args.push("/u".to_string());
+            args.push("/u");
         }
-        args.push("/s".into());
-        args.push(dll.display().to_string());
-        let st = Command::new("regsvr32.exe")
+        args.push("/s");
+        let st = Command::new(&exe)
             .args(&args)
+            .arg(dll)
             .creation_flags(CREATE_NO_WINDOW)
             .status()?;
         if !st.success() {
@@ -284,16 +341,16 @@ pub fn regsvr32(dll: &Path, unregister: bool) -> Result<()> {
         }
         return Ok(());
     }
-    let params = wide(&format!(
-        "{}/s \"{}\"",
-        if unregister { "/u " } else { "" },
-        dll.display()
-    ));
+    let exe: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let mut params = OsString::from(if unregister { "/u /s \"" } else { "/s \"" });
+    params.push(dll);
+    params.push("\"");
+    let params: Vec<u16> = params.encode_wide().chain([0]).collect();
     let mut info = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpVerb: w!("runas"),
-        lpFile: w!("regsvr32.exe"),
+        lpFile: PCWSTR(exe.as_ptr()),
         lpParameters: PCWSTR(params.as_ptr()),
         nShow: SW_HIDE.0,
         ..Default::default()
@@ -304,11 +361,16 @@ pub fn regsvr32(dll: &Path, unregister: bool) -> Result<()> {
         }
         return Err(e.into());
     }
+    if info.hProcess.is_invalid() {
+        bail!("ShellExecuteExW did not return a process handle for regsvr32");
+    }
+    let process = OwnedHandle(info.hProcess);
     let mut code = 0u32;
     unsafe {
-        WaitForSingleObject(info.hProcess, INFINITE);
-        let _ = GetExitCodeProcess(info.hProcess, &mut code);
-        let _ = CloseHandle(info.hProcess);
+        if WaitForSingleObject(process.0, INFINITE) != WAIT_OBJECT_0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        GetExitCodeProcess(process.0, &mut code)?;
     }
     if code != 0 {
         bail!("regsvr32 が失敗しました(終了コード {code})");
@@ -321,8 +383,12 @@ pub fn install_layout_or_tip(add: bool) -> Result<()> {
     type F = unsafe extern "system" fn(PCWSTR, u32) -> BOOL;
     let spec = wide(&format!("0411:{CLSID}{PROFILE}"));
     unsafe {
-        let lib = LoadLibraryW(w!("input.dll"))?;
-        let Some(f) = GetProcAddress(lib, s!("InstallLayoutOrTip")) else {
+        let lib = Library(LoadLibraryExW(
+            w!("input.dll"),
+            None,
+            LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )?);
+        let Some(f) = GetProcAddress(lib.0, s!("InstallLayoutOrTip")) else {
             bail!("InstallLayoutOrTip が見つかりません")
         };
         let f: F = std::mem::transmute(f);
@@ -338,7 +404,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 pub fn run_hidden(exe: &str, args: &[&str]) -> Result<()> {
-    let st = Command::new(exe)
+    let st = Command::new(system_exe(exe)?)
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -350,11 +416,16 @@ pub fn run_hidden(exe: &str, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Starts `cmd.exe /c <line>` that outlives this process. The line goes verbatim: cmd does not read the
-/// `\"` escaping that Command gives an argument with quotes in it.
-pub fn spawn_cmd_detached(line: &str) -> Result<()> {
-    Command::new("cmd.exe")
-        .raw_arg(format!("/c {line}"))
+/// Starts a detached command to delete the uninstaller once it has exited.
+pub fn spawn_self_cleanup(exe: &Path, dir: &Path) -> Result<()> {
+    Command::new(system_exe("cmd.exe")?)
+        .env("KARUKAN_CLEANUP_EXE", exe)
+        .env("KARUKAN_CLEANUP_DIR", dir)
+        .env("KARUKAN_CLEANUP_PING", system_exe("ping.exe")?)
+        .raw_arg(concat!(
+            r#"/d /v:off /s /c ""%KARUKAN_CLEANUP_PING%" -n 3 127.0.0.1 >nul"#,
+            r#" & del /f /q "%KARUKAN_CLEANUP_EXE%" 2>nul & rmdir "%KARUKAN_CLEANUP_DIR%" 2>nul""#,
+        ))
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()?;
     Ok(())
@@ -372,53 +443,67 @@ pub fn stop_servers(dir: &Path) -> usize {
         TH32CS_SNAPPROCESS,
     };
     use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
-        QueryFullProcessImageNameW, TerminateProcess,
+        GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
     };
+    const SERVER: &str = "karukan-imserver.exe";
     let Ok(dir) = dir.canonicalize() else {
         return 0;
     };
+    let expected = dir.join(SERVER);
+    let timestamp = |t: FILETIME| (t.dwHighDateTime, t.dwLowDateTime);
     let mut stopped = 0;
+    let mut buf = vec![0u16; 32768];
     unsafe {
+        let snapshot_start = timestamp(GetSystemTimeAsFileTime());
         let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
             return 0;
         };
+        let snap = OwnedHandle(snap);
         let mut pe = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             ..Default::default()
         };
-        let mut more = Process32FirstW(snap, &mut pe).is_ok();
+        let mut more = Process32FirstW(snap.0, &mut pe).is_ok();
         while more {
             let len = pe.szExeFile.iter().position(|&c| c == 0).unwrap_or(0);
-            let name = String::from_utf16_lossy(&pe.szExeFile[..len]).to_ascii_lowercase();
-            if name.starts_with("karukan-imserver")
+            let name = OsString::from_wide(&pe.szExeFile[..len]);
+            if name.eq_ignore_ascii_case(SERVER)
                 && let Ok(h) = OpenProcess(
-                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                    PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
                     false,
                     pe.th32ProcessID,
                 )
             {
-                let mut buf = [0u16; 1024];
+                // Verify identity and terminate through the same handle. A PID
+                // may have been reused since the process snapshot was taken.
+                let h = OwnedHandle(h);
+                let (mut created, mut exited, mut kernel, mut user) = Default::default();
                 let mut n = buf.len() as u32;
-                let here = QueryFullProcessImageNameW(
-                    h,
-                    PROCESS_NAME_WIN32,
-                    windows::core::PWSTR(buf.as_mut_ptr()),
-                    &mut n,
-                )
-                .is_ok()
-                    && PathBuf::from(String::from_utf16_lossy(&buf[..n as usize]))
-                        .canonicalize()
-                        .is_ok_and(|p| p.starts_with(&dir));
-                if here && TerminateProcess(h, 1).is_ok() {
-                    let _ = WaitForSingleObject(h, 3000);
+                let here = GetProcessTimes(h.0, &mut created, &mut exited, &mut kernel, &mut user)
+                    .is_ok()
+                    && timestamp(created) <= snapshot_start
+                    && QueryFullProcessImageNameW(
+                        h.0,
+                        PROCESS_NAME_WIN32,
+                        windows::core::PWSTR(buf.as_mut_ptr()),
+                        &mut n,
+                    )
+                    .is_ok()
+                    && buf.get(..n as usize).is_some_and(|units| {
+                        PathBuf::from(OsString::from_wide(units))
+                            .canonicalize()
+                            .is_ok_and(|p| p == expected)
+                    });
+                if here
+                    && TerminateProcess(h.0, 1).is_ok()
+                    && WaitForSingleObject(h.0, 3000) == WAIT_OBJECT_0
+                {
                     stopped += 1;
                 }
-                let _ = CloseHandle(h);
             }
-            more = Process32NextW(snap, &mut pe).is_ok();
+            more = Process32NextW(snap.0, &mut pe).is_ok();
         }
-        let _ = CloseHandle(snap);
     }
     stopped
 }

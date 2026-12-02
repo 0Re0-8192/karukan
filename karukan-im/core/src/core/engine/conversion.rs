@@ -197,10 +197,19 @@ impl InputMethodEngine {
             learning,
         );
 
-        let seen: HashSet<&str> = candidates.iter().map(|c| c.text.as_str()).collect();
+        let seen: HashSet<String> = candidates
+            .iter()
+            .map(|c| {
+                if c.source == CandidateSource::Model {
+                    self.settle_text(&c.text)
+                } else {
+                    c.text.clone()
+                }
+            })
+            .collect();
         if !prev_suggest_text.is_empty()
             && prev_suggest_text != reading
-            && !seen.contains(prev_suggest_text.as_str())
+            && !seen.contains(&prev_suggest_text)
         {
             // the head is then this text, so its numbers the other way go
             // right behind it, not behind the model's own first answer
@@ -883,16 +892,24 @@ impl InputMethodEngine {
     /// composition is learned again at the commit, against the hiragana
     /// behind the baked text ([`Self::learning_reading`]).
     fn bake_selection_then_type(&mut self, key: &KeyEvent) -> EngineResult {
-        if let Some((text, reading)) = self.selected_conversion_info()
+        if let Some((text, maybe_reading)) = self.selected_conversion_info()
             && !text.is_empty()
         {
-            let reading =
-                reading.unwrap_or_else(|| self.input_buf.settled_reading(&self.converters.romaji));
-            let reading = self.learning_reading(&reading);
-            self.record_learning(&reading, &text);
-            self.baked = Baked {
-                reading: Some(reading),
-                chars: text.chars().count(),
+            self.baked = match maybe_reading {
+                Some(reading) if !self.baked.skip_learning => {
+                    let reading = self.learning_reading(&reading);
+                    self.record_learning(&reading, &text);
+                    Baked {
+                        reading: Some(reading),
+                        chars: text.chars().count(),
+                        skip_learning: false,
+                    }
+                }
+                _ => Baked {
+                    reading: None,
+                    chars: text.chars().count(),
+                    skip_learning: true,
+                },
             };
             self.input_buf.replace_all_settled(&text);
             self.raw_keys.clear();
@@ -991,7 +1008,7 @@ impl InputMethodEngine {
     /// buffer is a `:query`, not a kana reading, and would corrupt the
     /// kana-keyed cache.
     pub(super) fn record_learning(&mut self, reading: &str, surface: &str) {
-        if self.mode.current() == InputMode::Emoji {
+        if self.mode.current() == InputMode::Emoji || self.baked.skip_learning {
             return;
         }
         if let Some(cache) = &mut self.learning {

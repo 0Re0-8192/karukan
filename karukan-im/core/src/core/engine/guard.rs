@@ -72,7 +72,8 @@ impl OverloadGuard {
             Budget::Live => 1,
             Budget::Space => SPACE_BUDGET_FACTOR,
         };
-        Some(now + self.budget? * factor)
+        let duration = self.budget?.checked_mul(factor)?;
+        now.checked_add(duration)
     }
 
     /// A call of `model` against `deadline` ended at `finished`: rest the

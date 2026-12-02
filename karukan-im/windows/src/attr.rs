@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 
-use windows::Win32::Foundation::{E_INVALIDARG, S_FALSE};
+use windows::Win32::Foundation::{E_INVALIDARG, E_POINTER, S_FALSE};
 use windows::Win32::UI::TextServices::{
     IEnumTfDisplayAttributeInfo, IEnumTfDisplayAttributeInfo_Impl, ITfDisplayAttributeInfo,
     ITfDisplayAttributeInfo_Impl, TF_ATTR_INPUT, TF_ATTR_TARGET_CONVERTED, TF_CT_NONE, TF_DA_COLOR,
@@ -12,6 +12,7 @@ use windows::Win32::UI::TextServices::{
 use windows::core::{BOOL, BSTR, GUID, Ref, Result, implement};
 
 use crate::guids::{GUID_ATTR_CONVERTED, GUID_ATTR_INPUT};
+use crate::tip::guard;
 
 fn no_color() -> TF_DA_COLOR {
     TF_DA_COLOR {
@@ -42,7 +43,7 @@ pub fn converted_attr() -> TF_DISPLAYATTRIBUTE {
     }
 }
 
-#[implement(ITfDisplayAttributeInfo)]
+#[implement(ITfDisplayAttributeInfo, Agile = false)]
 pub struct AttrInfo {
     guid: GUID,
     desc: &'static str,
@@ -79,17 +80,19 @@ impl AttrInfo {
 
 impl ITfDisplayAttributeInfo_Impl for AttrInfo_Impl {
     fn GetGUID(&self) -> Result<GUID> {
-        Ok(self.guid)
+        guard(Err(E_INVALIDARG.into()), || Ok(self.guid))
     }
     fn GetDescription(&self) -> Result<BSTR> {
-        Ok(BSTR::from(self.desc))
+        guard(Err(E_INVALIDARG.into()), || Ok(BSTR::from(self.desc)))
     }
     fn GetAttributeInfo(&self, pda: *mut TF_DISPLAYATTRIBUTE) -> Result<()> {
-        if pda.is_null() {
-            return Err(E_INVALIDARG.into());
-        }
-        unsafe { *pda = self.attr };
-        Ok(())
+        guard(Err(E_INVALIDARG.into()), || {
+            if pda.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            unsafe { *pda = self.attr };
+            Ok(())
+        })
     }
     fn SetAttributeInfo(&self, _pda: *const TF_DISPLAYATTRIBUTE) -> Result<()> {
         Ok(())
@@ -99,7 +102,7 @@ impl ITfDisplayAttributeInfo_Impl for AttrInfo_Impl {
     }
 }
 
-#[implement(IEnumTfDisplayAttributeInfo)]
+#[implement(IEnumTfDisplayAttributeInfo, Agile = false)]
 pub struct EnumAttr {
     pos: Cell<usize>,
 }
@@ -113,10 +116,12 @@ impl EnumAttr {
 
 impl IEnumTfDisplayAttributeInfo_Impl for EnumAttr_Impl {
     fn Clone(&self) -> Result<IEnumTfDisplayAttributeInfo> {
-        let e = EnumAttr {
-            pos: Cell::new(self.pos.get()),
-        };
-        Ok(e.into())
+        guard(Err(E_INVALIDARG.into()), || {
+            let e = EnumAttr {
+                pos: Cell::new(self.pos.get()),
+            };
+            Ok(e.into())
+        })
     }
     fn Next(
         &self,
@@ -124,26 +129,31 @@ impl IEnumTfDisplayAttributeInfo_Impl for EnumAttr_Impl {
         rginfo: *mut Option<ITfDisplayAttributeInfo>,
         pcfetched: *mut u32,
     ) -> Result<()> {
-        let mut fetched = 0u32;
-        while fetched < ulcount && self.pos.get() < 2 {
-            let info = if self.pos.get() == 0 {
-                AttrInfo::input()
+        guard(Err(E_INVALIDARG.into()), || {
+            if ulcount > 0 && rginfo.is_null() {
+                return Err(E_POINTER.into());
+            }
+            let mut fetched = 0u32;
+            while fetched < ulcount && self.pos.get() < 2 {
+                let info = if self.pos.get() == 0 {
+                    AttrInfo::input()
+                } else {
+                    AttrInfo::converted()
+                };
+                // the caller's array is uninitialised: write, never assign (which would drop garbage)
+                unsafe { rginfo.add(fetched as usize).write(Some(info)) };
+                self.pos.set(self.pos.get() + 1);
+                fetched += 1;
+            }
+            if !pcfetched.is_null() {
+                unsafe { *pcfetched = fetched };
+            }
+            if fetched == ulcount {
+                Ok(())
             } else {
-                AttrInfo::converted()
-            };
-            // the caller's array is uninitialised: write, never assign (which would drop garbage)
-            unsafe { rginfo.add(fetched as usize).write(Some(info)) };
-            self.pos.set(self.pos.get() + 1);
-            fetched += 1;
-        }
-        if !pcfetched.is_null() {
-            unsafe { *pcfetched = fetched };
-        }
-        if fetched == ulcount {
-            Ok(())
-        } else {
-            Err(S_FALSE.into())
-        }
+                Err(S_FALSE.into())
+            }
+        })
     }
     fn Reset(&self) -> Result<()> {
         self.pos.set(0);

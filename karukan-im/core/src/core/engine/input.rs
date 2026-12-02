@@ -61,7 +61,7 @@ impl InputMethodEngine {
                         let pending = self.input_buf.pending();
                         format!("{text}{}", self.converters.romaji.convert_flush(&pending))
                     }
-                    None => converted,
+                    None => self.settle_text(&converted),
                 };
                 Some((vec![converted], reading))
             })
@@ -248,6 +248,7 @@ impl InputMethodEngine {
     /// ends the composition. Space, Enter and candidate selection then work
     /// on it as on a typed one.
     pub fn set_reading(&mut self, reading: &str) -> EngineResult {
+        self.poll_loaded_models();
         self.state = InputState::Empty;
         self.clear_composition();
         self.mode = ModeState::default();
@@ -263,7 +264,8 @@ impl InputMethodEngine {
         self.state = InputState::Composing {
             preedit: Preedit::new(),
         };
-        self.refresh_input_state()
+        let result = self.refresh_input_state();
+        self.hide_candidate_window(result)
     }
 
     /// The space the Space key inputs: the configured one while typing
@@ -380,7 +382,9 @@ impl InputMethodEngine {
                     let is_shift_alpha = ch.is_ascii_uppercase()
                         || (key.modifiers.shift_key && ch.is_ascii_alphabetic());
 
-                    if is_shift_alpha && self.mode.current() != InputMode::Alphabet {
+                    if is_shift_alpha
+                        && !matches!(self.mode.current(), InputMode::Alphabet | InputMode::Emoji)
+                    {
                         // Bake katakana before switching so preedit doesn't
                         // revert; in kana mode the live romaji stays live so
                         // typing next to it can still combine
@@ -551,7 +555,8 @@ impl InputMethodEngine {
             let converted = self
                 .chunked_auto_suggest()
                 .unwrap_or_else(|| reading.clone());
-            self.live_english(&converted).unwrap_or(converted)
+            self.live_english(&converted)
+                .unwrap_or_else(|| self.settle_text(&converted))
         } else if letters_left && !live_text.is_empty() {
             // a word of four letters or more: a shorter one takes the kana
             // before the letters by chance (`wase|dad` for 早稲田 + d)
@@ -615,6 +620,7 @@ impl InputMethodEngine {
         // cancels)
         if !self.live_text_with_pending().is_empty() {
             self.live.shown = false;
+            self.shown_suggestions = CandidateList::default();
             let preedit = self.set_composing_state();
             return EngineResult::consumed()
                 .with_action(EngineAction::UpdatePreedit(preedit))

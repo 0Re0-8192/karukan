@@ -4,8 +4,9 @@
 
 use std::cell::{Cell, RefCell};
 
-use windows::Win32::Foundation::COLORREF;
-use windows::Win32::Foundation::{E_INVALIDARG, E_NOTIMPL, HWND, POINT, RECT};
+use windows::Win32::Foundation::{
+    COLORREF, E_FAIL, E_INVALIDARG, E_NOTIMPL, HWND, LPARAM, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateBitmap,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DT_CENTER,
@@ -25,15 +26,16 @@ use windows::Win32::UI::TextServices::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyMenu, GetSystemMetrics, HICON,
-    ICONINFO, MF_STRING, SM_CXSMICON, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN, TPM_VERTICAL, TPMPARAMS, TRACK_POPUP_MENU_FLAGS,
-    TrackPopupMenuEx,
+    ICONINFO, MF_STRING, PostMessageW, SM_CXSMICON, SetForegroundWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_LEFTBUTTON, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTALIGN, TPM_TOPALIGN,
+    TPM_VERTICAL, TPMPARAMS, TRACK_POPUP_MENU_FLAGS, TrackPopupMenuEx, WM_NULL,
 };
 use windows::core::{BSTR, GUID, IUnknown, Interface, Ref, Result, implement, w};
 
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
 
 use crate::guids::CLSID_KARUKAN;
+use crate::tip::guard;
 
 /// Menu item ids.
 const ID_WORD: u32 = 1;
@@ -47,7 +49,7 @@ pub struct Hooks {
     pub owner: Box<dyn Fn() -> Option<windows::Win32::Foundation::HWND>>,
 }
 
-#[implement(ITfLangBarItemButton, ITfSource)]
+#[implement(ITfLangBarItemButton, ITfSource, Agile = false)]
 pub struct ModeButton {
     hooks: Hooks,
     sink: RefCell<Option<ITfLangBarItemSink>>,
@@ -126,7 +128,13 @@ fn draw_icon(label: &str) -> Result<HICON> {
         };
         let dc = CreateCompatibleDC(None);
         let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
-        let color = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+        let color = match CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = DeleteDC(dc);
+                return Err(e);
+            }
+        };
         let old = SelectObject(dc, HGDIOBJ(color.0));
         let font = CreateFontW(
             -(n * 7 / 8),
@@ -275,7 +283,7 @@ mod dark_menu {
     }
 
     unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        unsafe {
+        crate::tip::guard(LRESULT(0), || unsafe {
             match msg {
                 WM_MEASUREITEM => {
                     let mi = &mut *(lp.0 as *mut MEASUREITEMSTRUCT);
@@ -322,11 +330,11 @@ mod dark_menu {
                 }
                 _ => DefWindowProcW(hwnd, msg, wp, lp),
             }
-        }
+        })
     }
 
     /// The hidden window the menu belongs to, made once per thread.
-    fn owner() -> Option<HWND> {
+    pub fn owner() -> Option<HWND> {
         if let Some(h) = OWNER.with(|o| o.get()) {
             return Some(h);
         }
@@ -365,43 +373,46 @@ mod dark_menu {
         }
     }
 
-    /// The menu and the window it belongs to.
-    pub fn build() -> Option<(HMENU, HWND)> {
+    /// The menu, its owner window, and the background brush (deleted after `DestroyMenu`).
+    pub fn build() -> Option<(HMENU, HWND, windows::Win32::Graphics::Gdi::HBRUSH)> {
         let own = owner()?;
         unsafe {
             let menu = CreatePopupMenu().ok()?;
+            let hbr = CreateSolidBrush(COLORREF(BG));
             let info = MENUINFO {
                 cbSize: std::mem::size_of::<MENUINFO>() as u32,
                 fMask: MIM_BACKGROUND,
-                hbrBack: CreateSolidBrush(COLORREF(BG)),
+                hbrBack: hbr,
                 ..Default::default()
             };
             let _ = SetMenuInfo(menu, &info);
             let _ = AppendMenuW(menu, MF_OWNERDRAW, ID_WORD as usize, PCWSTR::null());
-            Some((menu, own))
+            Some((menu, own, hbr))
         }
     }
 }
 
 impl ITfLangBarItem_Impl for ModeButton_Impl {
     fn GetInfo(&self, pinfo: *mut TF_LANGBARITEMINFO) -> Result<()> {
-        if pinfo.is_null() {
-            return Err(E_INVALIDARG.into());
-        }
-        let mut desc = [0u16; 32];
-        for (d, c) in desc.iter_mut().zip("karukan".encode_utf16()) {
-            *d = c;
-        }
-        unsafe {
-            *pinfo = TF_LANGBARITEMINFO {
-                clsidService: CLSID_KARUKAN,
-                guidItem: GUID_LBI_INPUTMODE,
-                dwStyle: TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY,
-                ulSort: 0,
-                szDescription: desc,
-            };
-        }
-        Ok(())
+        guard(Err(E_FAIL.into()), || {
+            if pinfo.is_null() {
+                return Err(E_INVALIDARG.into());
+            }
+            let mut desc = [0u16; 32];
+            for (d, c) in desc.iter_mut().zip("karukan".encode_utf16()) {
+                *d = c;
+            }
+            unsafe {
+                *pinfo = TF_LANGBARITEMINFO {
+                    clsidService: CLSID_KARUKAN,
+                    guidItem: GUID_LBI_INPUTMODE,
+                    dwStyle: TF_LBI_STYLE_BTN_BUTTON | TF_LBI_STYLE_SHOWNINTRAY,
+                    ulSort: 0,
+                    szDescription: desc,
+                };
+            }
+            Ok(())
+        })
     }
     fn GetStatus(&self) -> Result<u32> {
         Ok(0)
@@ -410,145 +421,162 @@ impl ITfLangBarItem_Impl for ModeButton_Impl {
         Err(E_NOTIMPL.into())
     }
     fn GetTooltipString(&self) -> Result<BSTR> {
-        Ok(BSTR::from(format!(
-            "karukan ({})",
-            text((self.hooks.is_open)())
-        )))
+        guard(Err(E_FAIL.into()), || {
+            Ok(BSTR::from(format!(
+                "karukan ({})",
+                text((self.hooks.is_open)())
+            )))
+        })
     }
 }
 
 impl ITfLangBarItemButton_Impl for ModeButton_Impl {
     fn OnClick(&self, click: TfLBIClick, pt: &POINT, prcarea: *const RECT) -> Result<()> {
-        log(&format!(
-            "OnClick {:?} at ({}, {}) open={}",
-            click.0,
-            pt.x,
-            pt.y,
-            (self.hooks.is_open)()
-        ));
-        if click == TF_LBI_CLK_LEFT {
-            (self.hooks.toggle)();
-        } else if click == TF_LBI_CLK_RIGHT {
-            unsafe {
-                // as Mozc does: the menu belongs to the app's focused window,
-                // ours only when there is none, and stays inside the work area
-                let app_owner = Some(GetFocus())
-                    .filter(|h| !h.is_invalid())
-                    .or_else(|| (self.hooks.owner)());
-                let area = prcarea.as_ref().copied().filter(|r| r.right > r.left);
-                let mon = MonitorFromPoint(*pt, MONITOR_DEFAULTTONEAREST);
-                let mut mi = MONITORINFO {
-                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                let work = GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcWork);
-                let (x, y, align) = menu_anchor(area, *pt, work);
-                let params = TPMPARAMS {
-                    cbSize: std::mem::size_of::<TPMPARAMS>() as u32,
-                    rcExclude: area.unwrap_or_default(),
-                };
-                let track = |menu: HMENU, owner: Option<HWND>| {
-                    TrackPopupMenuEx(
-                        menu,
-                        (TPM_NONOTIFY | TPM_RETURNCMD | TPM_LEFTBUTTON | align).0,
-                        x,
-                        y,
-                        owner.unwrap_or_default(),
-                        area.map(|_| &params as *const TPMPARAMS),
-                    )
-                };
-                // dark like the taskbar's own menus when the taskbar is dark:
-                // drawn by our own window, which the menu then belongs to (the
-                // app's window is left alone)
-                let mut picked = windows::core::BOOL(0);
-                let mut owner = app_owner;
-                let mut shown = false;
-                if taskbar_is_dark()
-                    && let Some((menu, own)) = dark_menu::build()
-                {
-                    let t0 = std::time::Instant::now();
-                    picked = track(menu, Some(own));
-                    let _ = DestroyMenu(menu);
-                    // nothing comes back at once only when it did not open
-                    shown = picked.0 != 0 || t0.elapsed() > std::time::Duration::from_millis(150);
-                    owner = Some(own);
-                    if !shown {
-                        log("dark menu did not open: the plain one");
+        guard(Err(E_FAIL.into()), || {
+            log(&format!(
+                "OnClick {:?} at ({}, {}) open={}",
+                click.0,
+                pt.x,
+                pt.y,
+                (self.hooks.is_open)()
+            ));
+            if click == TF_LBI_CLK_LEFT {
+                (self.hooks.toggle)();
+            } else if click == TF_LBI_CLK_RIGHT {
+                unsafe {
+                    // as Mozc does: the menu belongs to the app's focused window,
+                    // ours only when there is none, and stays inside the work area
+                    let app_owner = Some(GetFocus())
+                        .filter(|h| !h.is_invalid())
+                        .or_else(|| (self.hooks.owner)())
+                        .or_else(dark_menu::owner);
+                    let area = prcarea.as_ref().copied().filter(|r| r.right > r.left);
+                    let mon = MonitorFromPoint(*pt, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    let work = GetMonitorInfoW(mon, &mut mi).as_bool().then_some(mi.rcWork);
+                    let (x, y, align) = menu_anchor(area, *pt, work);
+                    let params = TPMPARAMS {
+                        cbSize: std::mem::size_of::<TPMPARAMS>() as u32,
+                        rcExclude: area.unwrap_or_default(),
+                    };
+                    let track = |menu: HMENU, owner: Option<HWND>| {
+                        if let Some(o) = owner {
+                            let _ = SetForegroundWindow(o);
+                        }
+                        let picked = TrackPopupMenuEx(
+                            menu,
+                            (TPM_NONOTIFY | TPM_RETURNCMD | TPM_LEFTBUTTON | align).0,
+                            x,
+                            y,
+                            owner.unwrap_or_default(),
+                            area.map(|_| &params as *const TPMPARAMS),
+                        );
+                        if let Some(o) = owner {
+                            let _ = PostMessageW(Some(o), WM_NULL, WPARAM(0), LPARAM(0));
+                        }
+                        picked
+                    };
+                    // dark like the taskbar's own menus when the taskbar is dark:
+                    // drawn by our own window, which the menu then belongs to (the
+                    // app's window is left alone)
+                    let picked;
+                    let owner;
+                    if taskbar_is_dark()
+                        && let Some((menu, own, hbr)) = dark_menu::build()
+                    {
+                        owner = Some(own);
+                        picked = track(menu, owner);
+                        let _ = DestroyMenu(menu);
+                        let _ = DeleteObject(HGDIOBJ(hbr.0));
+                    } else {
+                        let menu = CreatePopupMenu()?;
+                        let _ = AppendMenuW(menu, MF_STRING, ID_WORD as usize, w!("単語の登録"));
+                        owner = app_owner;
+                        picked = track(menu, owner);
+                        let _ = DestroyMenu(menu);
+                    }
+                    log(&format!(
+                        "menu area={area:?} work={work:?} at ({x}, {y}) align={:#x}",
+                        align.0
+                    ));
+                    let err = windows::Win32::Foundation::GetLastError();
+                    log(&format!(
+                        "menu owner={:?} picked={} err={err:?}",
+                        owner.map(|h| h.0),
+                        picked.0
+                    ));
+                    if picked.0 as u32 == ID_WORD {
+                        (self.hooks.register_word)();
                     }
                 }
-                if !shown {
-                    let menu = CreatePopupMenu()?;
-                    let _ = AppendMenuW(menu, MF_STRING, ID_WORD as usize, w!("単語の登録"));
-                    owner = app_owner;
-                    picked = track(menu, owner);
-                    let _ = DestroyMenu(menu);
-                }
-                log(&format!(
-                    "menu area={area:?} work={work:?} at ({x}, {y}) align={:#x}",
-                    align.0
-                ));
-                let err = windows::Win32::Foundation::GetLastError();
-                log(&format!(
-                    "menu owner={:?} picked={} err={err:?}",
-                    owner.map(|h| h.0),
-                    picked.0
-                ));
-                if picked.0 as u32 == ID_WORD {
-                    (self.hooks.register_word)();
-                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
     fn InitMenu(&self, pmenu: Ref<ITfMenu>) -> Result<()> {
-        log("InitMenu");
-        let menu = pmenu.ok()?;
-        let label: Vec<u16> = "単語の登録".encode_utf16().collect();
-        unsafe {
-            menu.AddMenuItem(
-                ID_WORD,
-                0,
-                HBITMAP::default(),
-                HBITMAP::default(),
-                &label,
-                std::ptr::null_mut(),
-            )
-        }
+        guard(Err(E_FAIL.into()), || {
+            log("InitMenu");
+            let menu = pmenu.ok()?;
+            let label: Vec<u16> = "単語の登録".encode_utf16().collect();
+            unsafe {
+                menu.AddMenuItem(
+                    ID_WORD,
+                    0,
+                    HBITMAP::default(),
+                    HBITMAP::default(),
+                    &label,
+                    std::ptr::null_mut(),
+                )
+            }
+        })
     }
     fn OnMenuSelect(&self, wid: u32) -> Result<()> {
-        if wid == ID_WORD {
-            (self.hooks.register_word)();
-        }
-        Ok(())
+        guard(Err(E_FAIL.into()), || {
+            if wid == ID_WORD {
+                (self.hooks.register_word)();
+            }
+            Ok(())
+        })
     }
     fn GetIcon(&self) -> Result<HICON> {
-        let open = (self.hooks.is_open)();
-        let icon = draw_icon(text(open));
-        log(&format!("GetIcon open={open} ok={}", icon.is_ok()));
-        icon
+        guard(Err(E_FAIL.into()), || {
+            let open = (self.hooks.is_open)();
+            let icon = draw_icon(text(open));
+            log(&format!("GetIcon open={open} ok={}", icon.is_ok()));
+            icon
+        })
     }
     fn GetText(&self) -> Result<BSTR> {
-        Ok(BSTR::from(text((self.hooks.is_open)())))
+        guard(Err(E_FAIL.into()), || {
+            Ok(BSTR::from(text((self.hooks.is_open)())))
+        })
     }
 }
 
 impl ITfSource_Impl for ModeButton_Impl {
     fn AdviseSink(&self, riid: *const GUID, punk: Ref<IUnknown>) -> Result<u32> {
-        if riid.is_null() || unsafe { *riid } != ITfLangBarItemSink::IID {
-            return Err(E_INVALIDARG.into());
-        }
-        let sink: ITfLangBarItemSink = punk.ok()?.cast()?;
-        log("AdviseSink");
-        *self.sink.borrow_mut() = Some(sink);
-        self.cookie.set(self.cookie.get().wrapping_add(1).max(1));
-        Ok(self.cookie.get())
+        guard(Err(E_FAIL.into()), || {
+            if riid.is_null() || unsafe { *riid } != ITfLangBarItemSink::IID {
+                return Err(E_INVALIDARG.into());
+            }
+            let sink: ITfLangBarItemSink = punk.ok()?.cast()?;
+            log("AdviseSink");
+            *self.sink.borrow_mut() = Some(sink);
+            self.cookie.set(self.cookie.get().wrapping_add(1).max(1));
+            Ok(self.cookie.get())
+        })
     }
     fn UnadviseSink(&self, dwcookie: u32) -> Result<()> {
-        log("UnadviseSink");
-        if dwcookie == self.cookie.get() {
-            *self.sink.borrow_mut() = None;
-        }
-        Ok(())
+        guard(Err(E_FAIL.into()), || {
+            log("UnadviseSink");
+            if dwcookie == self.cookie.get() {
+                *self.sink.borrow_mut() = None;
+            }
+            Ok(())
+        })
     }
 }
 

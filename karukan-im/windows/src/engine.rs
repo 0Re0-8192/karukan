@@ -27,6 +27,7 @@ pub struct Mods {
     pub shift: bool,
     pub control: bool,
     pub alt: bool,
+    pub super_key: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -329,22 +330,30 @@ pub mod pipe {
     //! handle is serialized by the system).
 
     use std::io;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, GENERIC_READ, GENERIC_WRITE, HANDLE,
+        WAIT_OBJECT_0,
     };
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, ReadFile, WriteFile,
+        CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, ReadFile,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT, WriteFile,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows::Win32::System::Threading::CreateEventW;
+    use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::core::HSTRING;
+
+    use super::CALL_TIMEOUT;
 
     fn to_io(e: windows::core::Error) -> io::Error {
         io::Error::from_raw_os_error(e.code().0 & 0xffff)
     }
 
-    pub struct Pipe(HANDLE);
+    pub struct Pipe {
+        handle: HANDLE,
+        closed: AtomicBool,
+    }
     // the handle is only used through overlapped calls, each with its own event
     unsafe impl Send for Pipe {}
     unsafe impl Sync for Pipe {}
@@ -359,32 +368,43 @@ pub mod pipe {
                     FILE_SHARE_NONE,
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAG_OVERLAPPED,
+                    FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     None,
                 )
             }
             .map_err(to_io)?;
-            Ok(Self(h))
+            Ok(Self {
+                handle: h,
+                closed: AtomicBool::new(false),
+            })
         }
 
         /// The server's process id.
         pub fn server_pid(&self) -> Option<u32> {
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
             let mut pid = 0u32;
             unsafe {
-                windows::Win32::System::Pipes::GetNamedPipeServerProcessId(self.0, &mut pid)
+                windows::Win32::System::Pipes::GetNamedPipeServerProcessId(self.handle, &mut pid)
                     .ok()?;
             }
             Some(pid)
         }
 
-        /// Make the pending read return, so the reader thread lets go of the handle.
+        /// Make pending I/O return, so the reader thread lets go of the handle.
         pub fn close(&self) {
-            unsafe {
-                let _ = CancelIoEx(self.0, None);
+            if !self.closed.swap(true, Ordering::AcqRel) {
+                unsafe {
+                    let _ = CancelIoEx(self.handle, None);
+                }
             }
         }
 
         fn io(&self, read: bool, buf: &mut [u8]) -> io::Result<usize> {
+            if self.closed.load(Ordering::Acquire) {
+                return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            }
             unsafe {
                 let ev = CreateEventW(None, true, false, None).map_err(to_io)?;
                 let mut ov = OVERLAPPED {
@@ -392,15 +412,27 @@ pub mod pipe {
                     ..Default::default()
                 };
                 let started = if read {
-                    ReadFile(self.0, Some(buf), None, Some(&mut ov))
+                    ReadFile(self.handle, Some(buf), None, Some(&mut ov))
                 } else {
-                    WriteFile(self.0, Some(buf), None, Some(&mut ov))
+                    WriteFile(self.handle, Some(buf), None, Some(&mut ov))
                 };
                 let result = match started {
                     Err(e) if e.code() != ERROR_IO_PENDING.to_hresult() => Err(e),
                     _ => {
                         let mut n = 0u32;
-                        GetOverlappedResult(self.0, &ov, &mut n, true).map(|_| n as usize)
+                        if !read {
+                            let wait = WaitForSingleObject(ev, CALL_TIMEOUT.as_millis() as u32);
+                            if wait != WAIT_OBJECT_0 {
+                                let _ = CancelIoEx(self.handle, Some(&ov));
+                                let _ = GetOverlappedResult(self.handle, &ov, &mut n, true);
+                                let _ = CloseHandle(ev);
+                                return Err(io::Error::new(
+                                    io::ErrorKind::TimedOut,
+                                    "pipe write timed out",
+                                ));
+                            }
+                        }
+                        GetOverlappedResult(self.handle, &ov, &mut n, true).map(|_| n as usize)
                     }
                 };
                 let _ = CloseHandle(ev);
@@ -415,8 +447,9 @@ pub mod pipe {
 
     impl Drop for Pipe {
         fn drop(&mut self) {
+            self.close();
             unsafe {
-                let _ = CloseHandle(self.0);
+                let _ = CloseHandle(self.handle);
             }
         }
     }

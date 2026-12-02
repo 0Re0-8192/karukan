@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, E_FAIL, E_POINTER, HINSTANCE, HMODULE, S_FALSE,
 };
 use windows::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+    GetModuleFileNameW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::core::{BOOL, GUID, HRESULT, PCSTR, PCWSTR, s};
 
@@ -51,7 +51,7 @@ fn newest_impl() -> Option<PathBuf> {
                 .and_then(|n| n.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            n.starts_with("karukan_tsf_impl") && n.ends_with(".dll")
+            n.starts_with("karukan_tsf_impl") && n.ends_with(".dll") && p.is_file()
         })
         .max_by_key(|p| p.file_name().map(|n| n.to_ascii_lowercase()))
 }
@@ -60,7 +60,7 @@ fn newest_impl() -> Option<PathBuf> {
 fn load() -> Option<HMODULE> {
     let path = newest_impl()?;
     let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    unsafe { LoadLibraryExW(PCWSTR(w.as_ptr()), None, LOAD_WITH_ALTERED_SEARCH_PATH).ok() }
+    unsafe { LoadLibraryExW(PCWSTR(w.as_ptr()), None, LOAD_LIBRARY_SEARCH_SYSTEM32).ok() }
 }
 
 unsafe fn proc<T: Copy>(m: HMODULE, name: PCSTR) -> Option<T> {

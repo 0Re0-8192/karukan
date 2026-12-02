@@ -1,6 +1,61 @@
 //! Cursor movement and character deletion
 
+use std::collections::HashMap;
+use std::sync::OnceLock;
+
 use super::*;
+
+static REVERSE_ROMAJI: OnceLock<HashMap<String, Vec<String>>> = OnceLock::new();
+
+fn reverse_romaji_map() -> &'static HashMap<String, Vec<String>> {
+    REVERSE_ROMAJI.get_or_init(|| {
+        const KEYS: &[u8] = b"abcdefghijklmnopqrstuvwxyz-";
+        let romaji = RomajiConverter::new();
+        let mut map: HashMap<String, Vec<String>> = HashMap::new();
+        let mut buf = [0u8; 3];
+        for len in 1..=3usize {
+            let total = KEYS.len().pow(len as u32);
+            for n in 0..total {
+                for d in 0..len {
+                    buf[d] = KEYS[(n / KEYS.len().pow((len - 1 - d) as u32)) % KEYS.len()];
+                }
+                let tail = std::str::from_utf8(&buf[..len]).unwrap();
+                let spelled = super::english_mix::with_decimal_points(romaji.convert_settle(tail));
+                let entry = map.entry(spelled).or_default();
+                if entry.len() < 4 && !entry.iter().any(|existing| existing == tail) {
+                    entry.push(tail.to_string());
+                }
+            }
+        }
+        map
+    })
+}
+
+fn decompose_with_map(rest: &str, map: &HashMap<String, Vec<String>>) -> Option<String> {
+    let mut out = String::new();
+    let mut rem = rest;
+    while !rem.is_empty() {
+        let mut matched = None;
+        for (idx, ch) in rem.char_indices().rev() {
+            let end = idx + ch.len_utf8();
+            let prefix = &rem[..end];
+            if let Some(tails) = map.get(prefix).or_else(|| {
+                prefix
+                    .is_ascii()
+                    .then(|| map.get(&prefix.to_ascii_lowercase()))
+                    .flatten()
+            }) && let Some(tail) = tails.first()
+            {
+                matched = Some((end, tail.as_str()));
+                break;
+            }
+        }
+        let (end, tail) = matched?;
+        out.push_str(tail);
+        rem = &rem[end..];
+    }
+    Some(out)
+}
 
 impl InputMethodEngine {
     /// Common helper for cursor movement: set the new display position.
@@ -16,6 +71,7 @@ impl InputMethodEngine {
             self.mode.exit_temporary();
         }
         self.input_buf.set_cursor(new_pos(&self.input_buf));
+        self.shown_suggestions = CandidateList::default();
         self.log_chunk_state("cursor");
         let preedit = self.set_composing_state();
         EngineResult::consumed()
@@ -75,30 +131,36 @@ impl InputMethodEngine {
         if spell(&self.raw_keys).eq_ignore_ascii_case(&target) {
             return;
         }
-        const KEYS: &[u8] = b"abcdefghijklmnopqrstuvwxyz-";
         let raw = self.raw_keys.clone();
+        let rev_map = reverse_romaji_map();
         for k in (0..raw.len()).rev() {
             let head = &raw[..k];
-            if !target.starts_with(&spell(head)) {
+            let head_spelled = spell(head);
+            let Some(rest) = target.strip_prefix(&head_spelled) else {
                 continue;
-            }
+            };
             if spell(head).eq_ignore_ascii_case(&target) {
                 self.raw_keys = head.to_string();
                 return;
             }
-            // shortest tail (up to 3 keys) that completes the reading
-            for len in 1..=3usize {
-                for n in 0..KEYS.len().pow(len as u32) {
-                    let tail: String = (0..len)
-                        .map(|d| {
-                            KEYS[(n / KEYS.len().pow((len - 1 - d) as u32)) % KEYS.len()] as char
-                        })
-                        .collect();
+            if let Some(tails) = rev_map.get(rest).or_else(|| {
+                rest.is_ascii()
+                    .then(|| rev_map.get(&rest.to_ascii_lowercase()))
+                    .flatten()
+            }) {
+                for tail in tails {
                     let cand = format!("{head}{tail}");
                     if spell(&cand).eq_ignore_ascii_case(&target) {
                         self.raw_keys = cand;
                         return;
                     }
+                }
+            }
+            if let Some(tail) = decompose_with_map(rest, rev_map) {
+                let cand = format!("{head}{tail}");
+                if spell(&cand).eq_ignore_ascii_case(&target) {
+                    self.raw_keys = cand;
+                    return;
                 }
             }
         }
@@ -135,5 +197,21 @@ impl InputMethodEngine {
     /// Move caret to end of input
     pub(super) fn move_caret_end(&mut self) -> EngineResult {
         self.move_caret(|buf| buf.char_count())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn realign_raw_keys_recovers_digraph_backspace_fast() {
+        let mut engine = InputMethodEngine::new();
+        for ch in ['k', 'y', 'o'] {
+            engine.process_key(&KeyEvent::press(Keysym(ch as u32)));
+        }
+        assert_eq!(engine.raw_keys, "kyo");
+        engine.process_key(&KeyEvent::press(Keysym::BACKSPACE));
+        assert_eq!(engine.raw_keys, "ki");
     }
 }

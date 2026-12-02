@@ -99,11 +99,16 @@ pub struct Key {
 /// Modifier state from a 256-byte `GetKeyboardState` array.
 pub fn mods_from_state(state: &[u8; 256]) -> Mods {
     let down = |vk: u32| state[vk as usize] & 0x80 != 0;
+    let lctrl = down(0xA2); // VK_LCONTROL
+    let ralt = down(0xA5); // VK_RMENU
+    // AltGr (Ctrl+RightAlt on international layouts) reports Control+RMENU:
+    // keep ToUnicodeEx able to emit printable characters unless LControl is down.
+    let alt_gr = down(VK_CONTROL) && ralt && !lctrl;
     Mods {
         shift: down(VK_SHIFT),
-        control: down(VK_CONTROL),
-        // AltGr reports as Ctrl+Alt; treat a lone right Alt as a layout shift.
-        alt: down(VK_MENU) && !down(VK_CONTROL),
+        control: down(VK_CONTROL) && !alt_gr,
+        alt: down(VK_MENU) && !alt_gr,
+        super_key: down(VK_LWIN) || down(VK_RWIN),
     }
 }
 

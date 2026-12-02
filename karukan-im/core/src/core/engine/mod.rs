@@ -706,6 +706,12 @@ impl InputMethodEngine {
             return EngineResult::not_consumed();
         }
 
+        // Alt and Super shortcuts belong to the host app / OS in every state
+        // (right-side mode toggles were already handled above).
+        if key.modifiers.alt_key || key.modifiers.super_key {
+            return EngineResult::not_consumed();
+        }
+
         // Ctrl+Shift+L: toggle live conversion (works in all states)
         if key.modifiers.control_key
             && key.modifiers.shift_key

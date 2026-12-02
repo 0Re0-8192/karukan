@@ -401,4 +401,7 @@ pub(in crate::core) struct Baked {
     /// How many characters the last bake settled; anything after them was
     /// typed later and is still its own reading.
     pub chars: usize,
+    /// Set when the baked candidate was non-learnable (`Date` or `F6..F10`),
+    /// so subsequent typing on top of it does not leak stale text into learning.
+    pub skip_learning: bool,
 }

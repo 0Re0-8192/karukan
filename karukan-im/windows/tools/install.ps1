@@ -57,6 +57,7 @@ foreach ($f in 'karukan_tsf.dll', 'karukan_tsf_loader.dll', 'karukan-imserver.ex
 }
 Copy-IfChanged (Join-Path $Source 'karukan_tsf_loader.dll') $dll
 Copy-IfChanged (Join-Path $Source 'karukan-imserver.exe') (Join-Path $Dest 'karukan-imserver.exe')
+& "$env:SystemRoot\System32\icacls.exe" (Join-Path $Dest 'karukan-imserver.exe') /setintegritylevel medium /Q | Out-Null
 $newImpl = Join-Path $Source 'karukan_tsf.dll'
 $impls = @(Get-ChildItem $Dest -Filter 'karukan_tsf_impl_*.dll' | Sort-Object Name)
 if ($impls.Count -gt 0 -and (Get-FileHash $newImpl).Hash -eq (Get-FileHash $impls[-1].FullName).Hash) {

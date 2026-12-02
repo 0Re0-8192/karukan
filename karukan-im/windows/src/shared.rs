@@ -19,15 +19,23 @@ use windows::Win32::System::Threading::{
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
 const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
+const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
 
-fn token_info(class: TOKEN_INFORMATION_CLASS) -> Option<Vec<u8>> {
+fn token_info(class: TOKEN_INFORMATION_CLASS) -> Option<Vec<u64>> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
         let mut len = 0u32;
         let _ = GetTokenInformation(token, class, None, 0, &mut len);
-        let mut buf = vec![0u8; len.max(4) as usize];
-        let ok = GetTokenInformation(token, class, Some(buf.as_mut_ptr().cast()), len, &mut len);
+        let words = (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
+        let mut buf = vec![0u64; words];
+        let ok = GetTokenInformation(
+            token,
+            class,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * std::mem::size_of::<u64>()) as u32,
+            &mut len,
+        );
         let _ = CloseHandle(token);
         ok.ok()?;
         Some(buf)
@@ -64,13 +72,19 @@ pub fn integrity() -> Option<u32> {
     })
 }
 
+/// True when the process is running at High integrity or higher (or when IL cannot be queried),
+/// in which case process-inherited debug/server environment overrides must not be trusted.
+pub fn is_elevated_or_high_il() -> bool {
+    integrity().is_none_or(|r| r >= SECURITY_MANDATORY_HIGH_RID)
+}
+
 /// An ordinary desktop app: not an app container, medium integrity or above. A
 /// low-integrity or sandboxed app cannot open the pipe and keeps a private server.
 pub fn eligible() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
         let container = token_info(TokenIsAppContainer)
-            .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) != 0)
+            .map(|b| (b[0] as u32) != 0)
             .unwrap_or(true);
         !container && integrity().is_some_and(|r| r >= SECURITY_MANDATORY_MEDIUM_RID)
     })
@@ -146,14 +160,24 @@ pub fn spawn_with_args(exe: &Path, args: &str, envs: &[(String, String)]) -> std
         .encode_utf16()
         .chain([0])
         .collect();
-    // the environment block: this process's variables with `envs` on top
-    let mut vars: Vec<(String, String)> = std::env::vars()
+    // the environment block: this process's variables with `envs` on top,
+    // sorted case-insensitively by variable name as CreateProcessW requires.
+    let mut vars: Vec<(String, String)> = std::env::vars_os()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.to_string_lossy().into_owned(),
+            )
+        })
         .filter(|(k, _)| !envs.iter().any(|(e, _)| e.eq_ignore_ascii_case(k)))
         .collect();
     vars.extend(envs.iter().cloned());
+    vars.sort_by_key(|(a, _)| a.to_uppercase().encode_utf16().collect::<Vec<u16>>());
     let mut block: Vec<u16> = Vec::new();
     for (k, v) in &vars {
-        block.extend(format!("{k}={v}").encode_utf16());
+        block.extend(k.encode_utf16());
+        block.push(b'=' as u16);
+        block.extend(v.encode_utf16());
         block.push(0);
     }
     block.push(0);

@@ -41,6 +41,35 @@ unsafe fn set_str(key: HKEY, name: Option<&str>, value: &str) -> Result<()> {
     }
 }
 
+struct RegKey(HKEY);
+
+impl Drop for RegKey {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = RegCloseKey(self.0);
+            }
+        }
+    }
+}
+
+struct ComInit(bool);
+
+impl ComInit {
+    unsafe fn apt() -> Self {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        Self(hr.is_ok())
+    }
+}
+
+impl Drop for ComInit {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 pub fn register() -> Result<()> {
     let path = crate::dll_path()
         .ok_or_else(|| windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL))?;
@@ -60,8 +89,10 @@ pub fn register() -> Result<()> {
             None,
         )
         .ok()?;
+        let _k_guard = RegKey(k);
         set_str(k, None, TIP_DESCRIPTION)?;
-        let _ = RegCloseKey(k);
+        drop(_k_guard);
+
         let mut k2 = HKEY::default();
         RegCreateKeyExW(
             HKEY_CLASSES_ROOT,
@@ -75,15 +106,14 @@ pub fn register() -> Result<()> {
             None,
         )
         .ok()?;
+        let _k2_guard = RegKey(k2);
         set_str(k2, None, &path)?;
         set_str(k2, Some("ThreadingModel"), "Apartment")?;
-        let _ = RegCloseKey(k2);
+        drop(_k2_guard);
 
         // TSF profile + categories
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let r = register_tsf(&path);
-        CoUninitialize();
-        r
+        let _com = ComInit::apt();
+        register_tsf(&path)
     }
 }
 
@@ -126,22 +156,25 @@ fn categories() -> [GUID; 5] {
 
 pub fn unregister() -> Result<()> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        if let Ok(cat) =
-            CoCreateInstance::<_, ITfCategoryMgr>(&CLSID_TF_CategoryMgr, None, CLSCTX_INPROC_SERVER)
         {
-            for c in categories() {
-                let _ = cat.UnregisterCategory(&CLSID_KARUKAN, &c, &CLSID_KARUKAN);
+            let _com = ComInit::apt();
+            if let Ok(cat) = CoCreateInstance::<_, ITfCategoryMgr>(
+                &CLSID_TF_CategoryMgr,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) {
+                for c in categories() {
+                    let _ = cat.UnregisterCategory(&CLSID_KARUKAN, &c, &CLSID_KARUKAN);
+                }
+            }
+            if let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
+                &CLSID_TF_InputProcessorProfiles,
+                None,
+                CLSCTX_INPROC_SERVER,
+            ) {
+                let _ = mgr.UnregisterProfile(&CLSID_KARUKAN, LANGID_JAPANESE, &GUID_PROFILE, 0);
             }
         }
-        if let Ok(mgr) = CoCreateInstance::<_, ITfInputProcessorProfileMgr>(
-            &CLSID_TF_InputProcessorProfiles,
-            None,
-            CLSCTX_INPROC_SERVER,
-        ) {
-            let _ = mgr.UnregisterProfile(&CLSID_KARUKAN, LANGID_JAPANESE, &GUID_PROFILE, 0);
-        }
-        CoUninitialize();
         let _ = RegDeleteTreeW(
             HKEY_CLASSES_ROOT,
             PCWSTR(wz(&format!("CLSID\\{}", clsid_string())).as_ptr()),
