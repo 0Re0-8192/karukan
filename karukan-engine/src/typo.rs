@@ -30,6 +30,13 @@ pub const CHANGE_COST: f32 = 2.0;
 /// Weight of a neighbour when nothing is known about the touch (ln): the
 /// kana have to read about 10^4.5 times better before a key is changed.
 pub const KEYS_ONLY_COST: f32 = 7.3;
+/// What letters the rules leave at the head of a word cost against putting
+/// them right (ln): a correction is taken when it reads no more than about
+/// 10^0.9 worse than the kana after the letters alone. `lsaizu` is Lサイズ,
+/// `gdearu` gである, `mlno` mlの (おさいず, げである, もの read 10^1–10^2.5 worse
+/// than さいず, である, の), while `tpmodachi` and `kskimasu` are slips
+/// (ともだち, かきます read about as well as もだち, きます or better).
+pub const WORD_HEAD_LETTERS_COST: f32 = 8.8;
 /// Alternatives weaker than this (ln, against the typed key) are not tried.
 const WEAKEST: f32 = -9.0;
 
@@ -84,6 +91,49 @@ pub struct Request<'a> {
     pub ended: bool,
 }
 
+/// What a reading holds besides kana and letters (marks, katakana): a
+/// correction must leave it as typed, or `rama-sko` would turn its `sk`
+/// into ↑ and `a-` into 〜 through the rules for symbols.
+fn marks(text: &str) -> String {
+    text.chars()
+        .filter(|&c| !c.is_ascii_alphabetic() && !matches!(c, 'ぁ'..='ゖ' | 'ー'))
+        .collect()
+}
+
+/// How many runs of letters `text` holds when every one stands at the
+/// head of a word — at the start, or after anything but kana; `None` when
+/// one follows kana.
+fn letter_runs_at_word_heads(text: &str) -> Option<usize> {
+    let mut runs = 0;
+    let mut prev: Option<char> = None;
+    for c in text.chars() {
+        if c.is_ascii_alphabetic() && !prev.is_some_and(|p| p.is_ascii_alphabetic()) {
+            if prev.is_some_and(|p| matches!(p, 'ぁ'..='ゖ' | 'ー')) {
+                return None;
+            }
+            runs += 1;
+        }
+        prev = Some(c);
+    }
+    Some(runs)
+}
+
+/// How many runs of kana in `text` open with a small kana no word starts
+/// with (ぁ ぃ ぅ ぇ ぉ ゃ ゅ ょ ゎ): a correction never makes one more (`xha`
+/// Xは is not ゃ through `xya`).
+fn small_kana_openings(text: &str) -> usize {
+    let mut prev_kana = false;
+    let mut n = 0;
+    for c in text.chars() {
+        let kana = matches!(c, 'ぁ'..='ゖ' | 'ー');
+        if kana && !prev_kana && "ぁぃぅぇぉゃゅょゎ".contains(c) {
+            n += 1;
+        }
+        prev_kana = kana;
+    }
+    n
+}
+
 /// The kana `keys` spell up to the unfired tail, the converter's own
 /// pending keys, and whether the kana keep a letter no rule took.
 fn read(romaji: &RomajiConverter, keys: &str, req: &Request) -> (String, String, bool) {
@@ -108,11 +158,18 @@ fn read(romaji: &RomajiConverter, keys: &str, req: &Request) -> (String, String,
 pub fn correct(req: &Request, romaji: &RomajiConverter, lm: &KanaLm) -> Option<String> {
     let typed: String = req.keys.iter().map(|k| k.key).collect();
     let (typed_text, typed_pending, typed_broken) = read(romaji, &typed, req);
+    let typed_marks = marks(&typed_text);
+    let typed_small = small_kana_openings(&typed_text);
+    // Letters the rules leave inside the kana are a slip (`くfて`); at the
+    // head of a word (the start, or after a space, a mark or a digit) they
+    // may be a word in letters (Lサイズ, mlの), and stand unless a
+    // correction reads about as well as the kana after them alone.
+    let word_heads = letter_runs_at_word_heads(&typed_text);
     let lm_score = |text: &str| LM_WEIGHT * std::f32::consts::LN_10 * lm.score(text, req.ended);
-    let typed_score = if typed_broken {
-        f32::NEG_INFINITY
-    } else {
-        lm_score(&typed_text)
+    let typed_score = match word_heads {
+        _ if !typed_broken => lm_score(&typed_text),
+        Some(runs) => lm_score(&typed_text) - WORD_HEAD_LETTERS_COST * runs as f32,
+        None => f32::NEG_INFINITY,
     };
 
     // Per editable position: the other keys it may have been, with weights.
@@ -148,7 +205,11 @@ pub fn correct(req: &Request, romaji: &RomajiConverter, lm: &KanaLm) -> Option<S
     let try_keys = |keys: &[char], weight: f32, best: &mut Option<(String, f32)>| {
         let s: String = keys.iter().collect();
         let (text, pending, broken) = read(romaji, &s, req);
-        if broken || pending != typed_pending {
+        if broken
+            || pending != typed_pending
+            || marks(&text) != typed_marks
+            || small_kana_openings(&text) > typed_small
+        {
             return;
         }
         let score = weight + lm_score(&text);
@@ -234,6 +295,23 @@ mod tests {
             assert_eq!(fix(keys, true), None, "{keys}");
             assert_eq!(fix(keys, false), None, "{keys}");
         }
+    }
+
+    #[test]
+    fn no_mark_comes_out_of_a_correction() {
+        // `zk` is ↑ and `z-` 〜 in the rules: no slip turns into them
+        assert_ne!(fix("ra-skomu", true).as_deref(), Some("ra-zkomu"));
+        assert_ne!(fix("a-bitora-zi", true).as_deref(), Some("z-bitora-zi"));
+    }
+
+    #[test]
+    fn a_word_in_letters_stands_and_a_slip_at_the_head_does_not() {
+        // Lサイズ, gである: the kana after the letter read better alone
+        for keys in ["lsaizu", "gdearu", "xha"] {
+            assert_eq!(fix(keys, true), None, "{keys}");
+        }
+        // ともだち reads far better than もだち
+        assert_eq!(fix("tpmodachi", true).as_deref(), Some("tomodachi"));
     }
 
     #[test]

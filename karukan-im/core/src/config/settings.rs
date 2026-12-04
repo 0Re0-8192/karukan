@@ -219,6 +219,10 @@ pub struct ConversionSettings {
     /// a letter no romaji rule takes always, kana that read fine only when
     /// the keyboard's touch model or a far better reading says so
     pub typo_correction: bool,
+    /// Let the keyboard's touch model (`alternatives` of `process_key`,
+    /// Gboard's `probable_key_event`) count in that. Off until a keyboard's
+    /// weights have been seen: flat ones would rewrite text typed right
+    pub typo_touch: bool,
 }
 
 /// Learning cache settings

@@ -76,3 +76,16 @@ are in the Public Domain, but Alan Beale <biljir@pobox.com> deserves special
 credit as he is the author of 12dicts and a major contributor to ENABLE2K.  In
 addition, he gave me an incredible amount of feedback and created a number of
 special lists in order to help improve the overall quality of ESDB.
+
+===============================================================================
+llm-jp-corpus v3 / Japanese Wikipedia (statistics only)
+https://gitlab.llm-jp.nii.ac.jp/datasets/llm-jp-corpus-v3
+https://ja.wikipedia.org/
+===============================================================================
+
+karukan-engine/data/kana_lm.bin holds no text: it is a hiragana character
+4-gram model (log probabilities of kana sequences of one to four characters,
+those of three or four seen fewer than ten times left out) counted over the
+kana readings of a sample of llm-jp-corpus v3 and Japanese Wikipedia
+(scripts/kana_lm_build.py). Wikipedia text is by Wikipedia contributors,
+under CC BY-SA 4.0.

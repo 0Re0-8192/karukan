@@ -65,6 +65,8 @@ english_mix = true
 # 押し間違えたキーを直す（kufteiki → くってい…）。ローマ字にならない文字は必ず、
 # かなとして読める打ち間違いは、タッチ位置（Gboard）か読みの自然さで確かなときだけ
 typo_correction = true
+# タッチ位置の確からしさ（Gboard の probable_key_event）も使う。実機の値を確かめるまで false
+typo_touch = false
 # ユーザー辞書: ~/.local/share/karukan-im/user_dicts/ に辞書ファイルを配置（Mozc TSV or KRKN binary）
 
 # 変換モデル。model / light_model はここのキーを参照する。値は 2 通り:

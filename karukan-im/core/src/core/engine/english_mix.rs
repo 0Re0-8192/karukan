@@ -34,6 +34,18 @@ fn words() -> &'static HashSet<&'static str> {
     })
 }
 
+/// Whether `s` (lowercase) is how a listed English word starts.
+pub(super) fn starts_english_word(s: &str) -> bool {
+    static SORTED: OnceLock<Vec<&'static str>> = OnceLock::new();
+    let sorted = SORTED.get_or_init(|| {
+        let mut v: Vec<&str> = words().iter().copied().collect();
+        v.sort_unstable();
+        v
+    });
+    let i = sorted.partition_point(|w| *w < s);
+    sorted.get(i).is_some_and(|w| w.starts_with(s))
+}
+
 /// Long product and tech names that win even where the keystrokes also
 /// read as kana (`youtube` is also ようつべ).
 fn names() -> &'static HashSet<&'static str> {

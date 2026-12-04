@@ -117,6 +117,8 @@ pub struct EngineConfig {
     pub english_mix: bool,
     /// Whether slipped keys in romaji typing are put right (see `typo`)
     pub typo_correction: bool,
+    /// Whether the keyboard's touch model counts in that (see `typo`)
+    pub typo_touch: bool,
     /// When the candidate window (aux line included) opens
     pub candidate_window: CandidateWindow,
     /// Which symbol the `,` `.` `/` `[` `]` keys type
@@ -158,6 +160,7 @@ impl EngineConfig {
             live_conversion: settings.conversion.live_conversion,
             english_mix: settings.conversion.english_mix,
             typo_correction: settings.conversion.typo_correction,
+            typo_touch: settings.conversion.typo_touch,
             candidate_window: settings.display.candidate_window,
             symbol: settings.symbol.style(),
             width: settings.width,
@@ -188,6 +191,7 @@ impl Default for EngineConfig {
             live_conversion: false,
             english_mix: true,
             typo_correction: true,
+            typo_touch: false,
             candidate_window: CandidateWindow::default(),
             symbol: SymbolStyle::default(),
             width: WidthRules::default(),

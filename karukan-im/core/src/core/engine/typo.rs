@@ -13,42 +13,27 @@
 use karukan_engine::typo::{self, Keystroke, Request};
 use karukan_engine::{KanaLm, RomajiConverter};
 
-use super::english_mix::{vowelless_run, with_decimal_points};
+use super::english_mix::{starts_english_word, vowelless_run, with_decimal_points};
 use super::*;
 
-/// Particles, as typed, that follow a word written in letters (`rno` Rの).
-const PARTICLES: [&str; 12] = [
-    "no", "wo", "ga", "ni", "de", "ha", "to", "mo", "he", "ya", "kara", "made",
-];
-
-/// Whether a run of letters in `keys` is a word in letters before a
-/// particle (`rno` Rの, `mlno` mlの, `swrwo` SWRを, `18.7kwno`): letters with
-/// no vowel the rules leave as letters, at the start of the run, then a
-/// particle — the whole run when the word is one letter, since a slip at
-/// the head of a word (`rmodachi` for ともだち) looks the same.
-fn letters_before_particle(keys: &str, romaji: &RomajiConverter) -> bool {
-    keys.split(|c: char| !c.is_ascii_alphabetic()).any(|run| {
-        let run = run.to_ascii_lowercase();
-        let head = run
-            .find(|c: char| "aeiou".contains(c))
-            .unwrap_or(run.len())
-            .min(4);
-        (1..=head).any(|k| {
-            let (word, rest) = run.split_at(k);
+/// Whether letters right after a digit start with ones the rules leave as
+/// letters (`25kteido` 25kていど, `3dkno`): a unit or a model number.
+fn letters_after_digit(keys: &str, romaji: &RomajiConverter) -> bool {
+    keys.char_indices().any(|(i, c)| {
+        c.is_ascii_digit() && {
+            let rest = &keys[i + 1..];
+            let run = &rest[..rest
+                .find(|c: char| !c.is_ascii_alphabetic())
+                .unwrap_or(rest.len())];
             romaji
-                .convert_settle(word)
-                .chars()
-                .any(|c| c.is_ascii_alphabetic())
-                && PARTICLES.iter().any(|p| {
-                    if k == 1 {
-                        rest == *p
-                    } else {
-                        rest.starts_with(p)
-                    }
-                })
-        })
+                .convert_settle(run)
+                .starts_with(|c: char| c.is_ascii_alphabetic())
+        }
     })
 }
+
+/// The longest committed phrase looked for around a change (chars).
+const KNOWN_WORD_CHARS: usize = 12;
 
 /// Keys before the last this many are never changed: a slip that far back
 /// is the user's to see, and each keystroke stays cheap however long the
@@ -58,13 +43,16 @@ const WINDOW_KEYS: usize = 40;
 impl InputMethodEngine {
     /// Like [`Self::process_key`], with the keys the touch may have been
     /// meant as and their ln weights against the key hit (a touchscreen
-    /// keyboard's touch model: Mozc's `probable_key_event`).
+    /// keyboard's touch model: Mozc's `probable_key_event`), which count
+    /// only with `[conversion] typo_touch`.
     pub fn process_key_with_alternatives(
         &mut self,
         key: &KeyEvent,
         alternatives: Vec<(char, f32)>,
     ) -> EngineResult {
-        self.key_alternatives = Some(alternatives);
+        if self.config.typo_touch {
+            self.key_alternatives = Some(alternatives);
+        }
         let result = self.process_key(key);
         self.key_alternatives = None;
         result
@@ -125,8 +113,13 @@ impl InputMethodEngine {
             .max(keys.len().saturating_sub(WINDOW_KEYS))
             .max(self.typo_cut_start(&keys));
         // English typed among the kana is no slip: the keys stand as typed,
-        // and a slip read into them before the word was whole is taken back
-        let meant = if start < end && !self.typed_as_english() {
+        // and a slip read into them before the word was whole is taken back.
+        // While typing, letters that could still become one wait (`spo` for
+        // `spotlight` would flash あぽ).
+        let meant = if start < end
+            && !self.typed_as_english()
+            && (ended || !self.typing_english_word(&typed))
+        {
             typo::correct(
                 &Request {
                     keys: &keys,
@@ -140,11 +133,47 @@ impl InputMethodEngine {
         } else {
             None
         }
+        .filter(|meant| !self.changes_a_known_word(&typed, meant))
         .unwrap_or(typed);
         if meant == self.raw_keys {
             return false;
         }
         self.rebuild_from_keys(&meant)
+    }
+
+    /// Whether `meant` changes the reading of `typed` inside a word the user
+    /// knows: one in the user dictionary or committed before. Their own
+    /// words are typed the way they want them (a name the kana model has
+    /// never seen reads like a slip).
+    fn changes_a_known_word(&self, typed: &str, meant: &str) -> bool {
+        let romaji = &self.converters.romaji;
+        let typed: Vec<char> = romaji.convert_settle(typed).chars().collect();
+        let meant: Vec<char> = romaji.convert_settle(meant).chars().collect();
+        let head = typed.iter().zip(&meant).take_while(|(a, b)| a == b).count();
+        let tail = typed[head..]
+            .iter()
+            .rev()
+            .zip(meant[head..].iter().rev())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let changed = head..typed.len() - tail;
+        let user = self.dicts.user.as_deref();
+        (0..=changed.start.min(typed.len().saturating_sub(1))).any(|from| {
+            let rest: String = typed[from..].iter().collect();
+            let in_user = user.is_some_and(|d| {
+                d.common_prefix_search(&rest).iter().any(|w| {
+                    let len = w.reading.chars().count();
+                    len >= 2 && from + len > changed.start
+                })
+            });
+            let learned = self.learning.as_ref().is_some_and(|l| {
+                (changed.end.max(from + 2)..=typed.len().min(from + KNOWN_WORD_CHARS)).any(|to| {
+                    !l.lookup(&typed[from..to].iter().collect::<String>())
+                        .is_empty()
+                })
+            });
+            in_user || learned
+        })
     }
 
     /// The keys to judge: the typed ones where they may still change, the
@@ -182,8 +211,9 @@ impl InputMethodEngine {
     }
 
     /// Whether the typed keys hold English among the kana (`pdf`,
-    /// `windowsdeha`, `rno`), the unfired tail aside: `windowsd` is
-    /// `windows` and a `d` on its way to で.
+    /// `windowsdeha`, `25k`), the unfired tail aside: `windowsd` is
+    /// `windows` and a `d` on its way to で. A letter at the head of a word
+    /// (`rno` Rの, `lsaizu` Lサイズ) is weighed by `typo::correct` itself.
     fn typed_as_english(&self) -> bool {
         let Some(typed) = self.typed.as_ref() else {
             return false;
@@ -193,16 +223,53 @@ impl InputMethodEngine {
         }
         let keys: String = typed.iter().map(|k| k.key).collect();
         if vowelless_run(&keys)
-            || letters_before_particle(&keys, &self.converters.romaji)
+            || letters_after_digit(&keys, &self.converters.romaji)
             || self.has_foreign_word(&keys)
             || self.corrections.is_known(&keys.to_ascii_lowercase())
         {
             return true;
         }
-        let tail = self.converters.romaji.convert(&keys).pending.len().min(3);
-        (0..=tail).any(|k| {
+        // the keys still unfired (`shipmentsk` is `shipments` + k), or up
+        // to three letters back to where a kana ends (`romanticwokatt` is
+        // `romantic` + をか + `tt`)
+        let romaji = &self.converters.romaji;
+        let pending = romaji.convert(&keys).pending.len();
+        let tail = keys.len()
+            - keys
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                .len();
+        (0..=tail.min(3).max(pending)).any(|k| {
             let head = &keys[..keys.len() - k];
-            !head.is_empty() && self.english_pieces_of(head)
+            !head.is_empty()
+                && (k <= pending || romaji.convert(head).pending.is_empty())
+                && self.english_pieces_of(head)
+        })
+    }
+
+    /// Whether the keys end in letters the rules leave as letters that start
+    /// a listed English word, after kana or at the start (`spo`, `kinouexpe`,
+    /// `konoporce`): a word still being typed.
+    fn typing_english_word(&self, keys: &str) -> bool {
+        if !self.config.english_mix {
+            return false;
+        }
+        let romaji = &self.converters.romaji;
+        let letters = keys.len()
+            - keys
+                .trim_end_matches(|c: char| c.is_ascii_alphabetic())
+                .len();
+        (2..=letters.min(24)).any(|k| {
+            let (head, word) = keys.split_at(keys.len() - k);
+            let lower = word.to_ascii_lowercase();
+            !romaji
+                .convert_settle(head)
+                .chars()
+                .any(|c| c.is_ascii_alphabetic())
+                && romaji
+                    .convert_settle(word)
+                    .chars()
+                    .any(|c| c.is_ascii_alphabetic())
+                && starts_english_word(&lower)
         })
     }
 
