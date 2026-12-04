@@ -9,7 +9,12 @@
 //! Items (one JSON object per line): id, src, ctx (text before the caret),
 //! keys (romaji and punctuation keys; a space is typed as Shift+Space, a
 //! capital with Shift, a newline as Enter mid-item),
-//! expected, optional also (other accepted outputs). OUT gets one line per
+//! expected, optional also (other accepted outputs), optional taps (per key
+//! of `keys`: where a letter was touched, `[x, y]` in key widths/heights
+//! from the centre of the key hit, as `sim_taps.py` writes them). With
+//! `--touch SX,SY` the taps go to the engine as a touch model would give
+//! them: a Gaussian of that spread around each QWERTY key (phone rows, the
+//! bottom row 1.5 keys in). OUT gets one line per
 //! item and is appended to: items already in it are skipped, so a run can be
 //! stopped and resumed. Settings and data come from KARUKAN_CONFIG_DIR /
 //! KARUKAN_DATA_DIR as for the server; the process runs at below-normal
@@ -50,18 +55,30 @@ impl Session {
         )
     }
 
+    fn touched_key(&mut self, c: char, alternatives: Vec<(char, f32)>) -> Value {
+        self.call(
+            "process_key",
+            json!({"keysym": c as u32, "alternatives": alternatives}),
+        )
+    }
+
     /// A fresh composition with `ctx` before the caret, the keys typed;
     /// returns whatever they committed on the way (a space typed into an
     /// empty composition is committed at once).
-    fn type_item(&mut self, ctx: &str, keys: &str) -> String {
+    fn type_item(&mut self, ctx: &str, keys: &str, touch: Option<(&[Value], Touch)>) -> String {
         let mut committed = String::new();
         self.call("reset", json!({}));
         self.call(
             "set_surrounding_text",
             json!({"text": ctx, "cursor_pos": ctx.chars().count()}),
         );
-        for c in keys.chars() {
+        for (i, c) in keys.chars().enumerate() {
+            let tap = touch.and_then(|(taps, t)| {
+                let xy = taps.get(i)?.as_array()?;
+                Some(t.alternatives(c, xy[0].as_f64()?, xy[1].as_f64()?))
+            });
             let r = match c {
+                c if tap.is_some() => self.touched_key(c, tap.unwrap_or_default()),
                 ' ' => self.key(0x20, true),
                 // a commit inside the item (English typed with Shift stays
                 // English until committed): Enter, and the app reports the
@@ -83,6 +100,50 @@ impl Session {
             committed.extend(actions(&r, "commit").filter_map(|a| a["text"].as_str()));
         }
         committed
+    }
+}
+
+/// A touch model for the simulated taps: a Gaussian around each key centre.
+#[derive(Clone, Copy)]
+struct Touch {
+    sx: f64,
+    sy: f64,
+}
+
+impl Touch {
+    const ROWS: [&'static str; 3] = ["qwertyuiop", "asdfghjkl", "zxcvbnm"];
+    const OFFSET: [f64; 3] = [0.0, 0.5, 1.5];
+
+    fn centre(c: char) -> Option<(f64, f64)> {
+        Self::ROWS.iter().enumerate().find_map(|(r, row)| {
+            row.find(c)
+                .map(|i| (Self::OFFSET[r] + i as f64 + 0.5, r as f64 + 0.5))
+        })
+    }
+
+    /// The keys around `hit`, ln weight against it, for a touch at (x, y)
+    /// from its centre.
+    fn alternatives(&self, hit: char, x: f64, y: f64) -> Vec<(char, f32)> {
+        let Some((cx, cy)) = Self::centre(hit) else {
+            return Vec::new();
+        };
+        let (px, py) = (cx + x, cy + y);
+        let ll = |(kx, ky): (f64, f64)| {
+            let (dx, dy) = (px - kx, py - ky);
+            -0.5 * (dx * dx / (self.sx * self.sx) + dy * dy / (self.sy * self.sy))
+        };
+        let base = ll((cx, cy));
+        Self::ROWS
+            .iter()
+            .flat_map(|row| row.chars())
+            .filter(|&d| d != hit)
+            .filter_map(|d| {
+                let (kx, ky) = Self::centre(d)?;
+                ((kx - cx).abs() <= 1.6 && (ky - cy).abs() <= 1.0)
+                    .then(|| (d, (ll((kx, ky)) - base) as f32))
+            })
+            .filter(|&(_, w)| w > -12.0)
+            .collect()
     }
 }
 
@@ -115,6 +176,13 @@ fn main() {
         .iter()
         .position(|a| a == "--limit")
         .map_or(usize::MAX, |i| args[i + 1].parse().unwrap());
+    let touch = args.iter().position(|a| a == "--touch").map(|i| {
+        let (sx, sy) = args[i + 1].split_once(',').expect("--touch SX,SY");
+        Touch {
+            sx: sx.parse().unwrap(),
+            sy: sy.parse().unwrap(),
+        }
+    });
     lower_priority();
 
     let done: HashSet<u64> = std::fs::File::open(out_path)
@@ -182,7 +250,9 @@ fn main() {
         let accepted: Vec<String> = accepted.iter().map(|t| fold(t)).collect();
 
         let t = Instant::now();
-        let mut got = s.type_item(ctx, keys);
+        let taps = it.get("taps").and_then(Value::as_array).map(Vec::as_slice);
+        let touched = taps.zip(touch);
+        let mut got = s.type_item(ctx, keys, touched);
         let r = s.key(RETURN, false);
         got.extend(actions(&r, "commit").filter_map(|a| a["text"].as_str()));
         let live_ms = t.elapsed().as_millis() as u64;
@@ -194,7 +264,7 @@ fn main() {
         });
         // Space's page only covers the last commit of a multi-commit item
         if !ok && !keys.contains('\n') {
-            s.type_item(ctx, keys);
+            s.type_item(ctx, keys, touched);
             let r = s.key(0x20, false);
             let cands: Vec<String> = actions(&r, "show_candidates")
                 .last()

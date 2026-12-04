@@ -160,6 +160,10 @@ impl CandidateBuilder {
 impl InputMethodEngine {
     /// Start kanji conversion for the current buffer (Space/Down/Tab).
     pub(super) fn start_conversion(&mut self, learning: LearningLookup) -> EngineResult {
+        // the reading is complete: a slip at its end can be judged now
+        if matches!(self.state, InputState::Composing { .. }) && self.correct_typos(true) {
+            self.refresh_input_state();
+        }
         // Resolve the reading without touching the composition, so Esc
         // returns to an editable buffer with the romaji tail still live.
         let reading = self.input_buf.settled_reading(&self.converters.romaji);

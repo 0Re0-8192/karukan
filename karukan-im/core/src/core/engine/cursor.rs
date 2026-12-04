@@ -86,12 +86,14 @@ impl InputMethodEngine {
         // element vanishes whole, re-exposing the live element before it
         // (`ytko` → BS → `o` → 「yと」); きょ is truncated per character.
         let reading_before = self.input_buf.reading();
+        let keys_before = self.raw_keys.chars().count();
         if !self.edit_with_chunk_breaks(|e| e.input_buf.backspace(&e.converters.romaji)) {
             // Nothing to delete
             return EngineResult::consumed();
         }
         self.raw_keys.pop();
         self.realign_raw_keys();
+        self.typed_keys_backspaced(keys_before);
 
         if let Some(result) = self.try_reset_if_empty() {
             return result;

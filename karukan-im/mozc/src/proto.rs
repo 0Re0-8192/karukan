@@ -178,6 +178,10 @@ impl W {
         self.tag(field, 0);
         self.varint(v as u64);
     }
+    pub fn double(&mut self, field: u32, v: f64) {
+        self.tag(field, 1);
+        self.0.extend_from_slice(&v.to_bits().to_le_bytes());
+    }
     pub fn bool(&mut self, field: u32, v: bool) {
         self.uint(field, v as u64);
     }

@@ -224,6 +224,7 @@ impl InputMethodEngine {
     pub(super) fn start_input(&mut self, ch: char) -> EngineResult {
         self.clear_composition();
         self.raw_keys.push(ch);
+        self.record_typed_key(ch);
 
         if self.mode.current() == InputMode::Alphabet {
             self.input_buf.push_direct(ch);
@@ -290,6 +291,7 @@ impl InputMethodEngine {
         // the keystrokes keep spelling the composition (`jacket ふぁー…`),
         // which English typed with spaces between the words depends on
         self.raw_keys.push(space);
+        self.record_typed_key(space);
         self.edit_with_chunk_breaks(|e| e.input_buf.push_direct(space));
         self.refresh_input_state()
     }
@@ -489,6 +491,7 @@ impl InputMethodEngine {
     /// In alphabet mode, inserts directly; otherwise goes through romaji conversion.
     pub(super) fn input_char(&mut self, ch: char) -> EngineResult {
         self.raw_keys.push(ch);
+        self.record_typed_key(ch);
         if self.acronym_just_ended(ch) {
             // `PC` + `no`: the all-caps word is over, the kana go on.
             self.mode.exit_temporary();
@@ -505,6 +508,7 @@ impl InputMethodEngine {
         // and that mark says it was a decimal point
         self.input_buf.decimal_point_before_digit(ch);
         self.edit_with_chunk_breaks(|e| e.input_buf.push_romaji(ch, &e.converters.romaji));
+        self.correct_typos(false);
 
         if let Some(result) = self.try_reset_if_empty() {
             return result;
@@ -587,6 +591,10 @@ impl InputMethodEngine {
 
     /// Commit the current composition (Enter).
     pub(super) fn commit_composing(&mut self) -> EngineResult {
+        // the reading is complete: a slip at its end can be judged now
+        if self.correct_typos(true) {
+            self.refresh_input_state();
+        }
         let (reading, text) = self.resolve_composing_commit();
 
         if text.is_empty() {

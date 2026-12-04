@@ -94,7 +94,10 @@ impl ImServer {
                 let params: ProcessKeyParams = parse_params(params)?;
                 let event =
                     KeyEvent::new(Keysym(params.keysym), params.modifiers, !params.is_release);
-                let result = self.engine.process_key(&event);
+                let result = match params.alternatives {
+                    Some(alts) => self.engine.process_key_with_alternatives(&event, alts),
+                    None => self.engine.process_key(&event),
+                };
                 self.key_result(result)
             }
             "select_candidate" => {

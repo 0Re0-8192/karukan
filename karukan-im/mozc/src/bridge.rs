@@ -308,10 +308,14 @@ impl<B: Backend> Bridge<B> {
             self.end_follow();
             self.set_context(inp);
         }
-        let params = json!({
+        let mut params = json!({
             "keysym": sym,
             "modifiers": {"shift": key.shift(), "control": key.ctrl(), "alt": key.alt()},
         });
+        // where the key was touched, when Gboard says: slips are judged by it
+        if let Some(alts) = key.alternatives() {
+            params["alternatives"] = json!(alts);
+        }
         let res = self.be.call("process_key", params)?;
         let (consumed, committed) = self.apply(&res);
         self.refresh_active();

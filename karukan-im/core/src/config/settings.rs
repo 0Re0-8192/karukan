@@ -215,6 +215,10 @@ pub struct ConversionSettings {
     /// Offer English words typed as plain romaji (`windowsdeha` →
     /// `windowsでは`) in live conversion and as a Space candidate
     pub english_mix: bool,
+    /// Put slipped keys in romaji typing right (`kufteiki` → くってい…):
+    /// a letter no romaji rule takes always, kana that read fine only when
+    /// the keyboard's touch model or a far better reading says so
+    pub typo_correction: bool,
 }
 
 /// Learning cache settings

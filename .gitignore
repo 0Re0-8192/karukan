@@ -34,6 +34,8 @@ __pycache__/
 
 build
 *.bin
+# the kana model the engine embeds (karukan-engine/src/kana_lm.rs)
+!karukan-engine/data/kana_lm.bin
 data/
 # Tracked data: symbol descriptions / variants for the rewriter
 !karukan-engine/data/

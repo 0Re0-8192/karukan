@@ -63,6 +63,11 @@ impl RomajiConverter {
         }
     }
 
+    /// Whether a user chain table replaces the built-in rules.
+    pub fn uses_chain_table(&self) -> bool {
+        self.chain.is_some()
+    }
+
     /// The width a character settles at once it is no longer a live
     /// keystroke. Applied by the caller, which is what knows when that is.
     pub fn width(&self) -> &WidthRules {

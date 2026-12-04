@@ -108,6 +108,11 @@ pub struct ProcessKeyParams {
     pub modifiers: KeyModifiers,
     #[serde(default)]
     pub is_release: bool,
+    /// Keys a touch may have been meant as, with their ln weights against
+    /// the key hit (`[["o", -0.2], ["u", -6.0]]`): a touchscreen keyboard's
+    /// touch model, for putting slipped keys right. Optional.
+    #[serde(default)]
+    pub alternatives: Option<Vec<(char, f32)>>,
 }
 
 #[derive(Debug, Deserialize)]

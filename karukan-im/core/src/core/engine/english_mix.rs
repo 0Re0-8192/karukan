@@ -754,6 +754,12 @@ impl InputMethodEngine {
         Some(pieces)
     }
 
+    /// Whether the keystrokes in `raw` hold an English word among the kana
+    /// (see [`Self::english_pieces`]).
+    pub(super) fn english_pieces_of(&self, raw: &str) -> bool {
+        self.english_pieces(raw).is_some()
+    }
+
     /// English words verbatim; kana runs through the model, each with the
     /// text before it as left context.
     fn assemble_pieces(&mut self, pieces: &[Piece]) -> String {

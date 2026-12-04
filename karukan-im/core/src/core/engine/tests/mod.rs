@@ -31,6 +31,7 @@ mod single_kanji;
 mod source_filter;
 mod strategy;
 mod surrounding;
+mod typo;
 mod user_dict;
 mod width;
 

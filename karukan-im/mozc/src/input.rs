@@ -80,6 +80,9 @@ pub struct Key {
     pub key_string: Option<String>,
     pub modifier_bits: u64,
     pub activated: Option<bool>,
+    /// `probable_key_event`: the keys a touch may have meant, with their
+    /// probabilities (a touchscreen keyboard's touch model).
+    pub probable: Vec<(u32, f64)>,
 }
 
 impl Key {
@@ -94,6 +97,38 @@ impl Key {
     }
     pub fn is_release(&self) -> bool {
         self.modifier_bits & M_KEY_UP != 0
+    }
+
+    /// The other letters the touch may have meant, with their ln weights
+    /// against the key hit (the engine's `alternatives`). `None` when the
+    /// keyboard sent no touch model for a letter.
+    pub fn alternatives(&self) -> Option<Vec<(char, f32)>> {
+        let hit = self.key_code?;
+        if self.probable.is_empty() || !(b'a' as u32..=b'z' as u32).contains(&hit) {
+            return None;
+        }
+        let others: f64 = self
+            .probable
+            .iter()
+            .filter(|(c, _)| *c != hit)
+            .map(|(_, p)| p)
+            .sum();
+        let p_hit = self
+            .probable
+            .iter()
+            .find(|(c, _)| *c == hit)
+            .map_or(1.0 - others, |(_, p)| *p)
+            .max(1e-3);
+        Some(
+            self.probable
+                .iter()
+                .filter(|(c, p)| *c != hit && *p > 0.0)
+                .filter_map(|&(c, p)| {
+                    let ch = char::from_u32(c).filter(char::is_ascii_lowercase)?;
+                    Some((ch, (p / p_hit).ln() as f32))
+                })
+                .collect(),
+        )
     }
 }
 
@@ -127,7 +162,21 @@ fn decode_key(b: &[u8]) -> Option<Key> {
     if let Some(m) = proto::get(&f, 2).and_then(|v| v.as_u64()) {
         mods |= m; // legacy `modifiers` bitfield
     }
+    let probable = f
+        .iter()
+        .filter(|(n, _)| *n == 8)
+        .filter_map(|(_, v)| {
+            let e = proto::parse(v.as_bytes()?)?;
+            let code = proto::get(&e, 1)?.as_u64()? as u32;
+            let p = match proto::get(&e, 10)? {
+                Val::Fixed64(bits) => f64::from_bits(bits),
+                _ => return None,
+            };
+            Some((code, p))
+        })
+        .collect();
     Some(Key {
+        probable,
         key_code: proto::get(&f, 1).and_then(|v| v.as_u64()).map(|v| v as u32),
         special: proto::get(&f, 3).and_then(|v| v.as_u64()).map(|v| v as u32),
         key_string: proto::get(&f, 5).and_then(|v| v.as_str()),
@@ -279,6 +328,30 @@ mod tests {
         let k = i.key.unwrap();
         assert_eq!(keysym(&k), Some('k' as u32));
         assert!(is_romaji_start(&k));
+    }
+
+    #[test]
+    fn probable_keys_become_alternatives() {
+        let b = command(|k| {
+            k.uint(1, 'i' as u64);
+            k.message(8, |e| {
+                e.uint(1, 'i' as u64);
+                e.double(10, 0.6);
+            });
+            k.message(8, |e| {
+                e.uint(1, 'o' as u64);
+                e.double(10, 0.3);
+            });
+        });
+        let (_, i) = decode_command_input(&b).unwrap();
+        let alts = i.key.unwrap().alternatives().unwrap();
+        assert_eq!(alts.len(), 1);
+        assert_eq!(alts[0].0, 'o');
+        assert!((alts[0].1 - (0.5f32).ln()).abs() < 1e-4);
+        // no touch model: nothing to say
+        let b = command(|k| k.uint(1, 'i' as u64));
+        let (_, i) = decode_command_input(&b).unwrap();
+        assert_eq!(i.key.unwrap().alternatives(), None);
     }
 
     #[test]

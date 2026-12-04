@@ -344,9 +344,12 @@ fn a_long_word_whose_kana_is_no_word_is_english() {
 
 #[test]
 fn a_typo_in_japanese_romaji_does_not_turn_english() {
-    // letters that are neither kana nor a word stay what kana input made of them
+    // letters that are neither kana nor a word stay what kana input made of
+    // them (with the slip left alone: putting it right is `typo`'s, and
+    // turns this into ありがとう)
     let mut engine = InputMethodEngine::new();
     engine.converters.kanji = None;
+    engine.config.typo_correction = false;
     type_str(&mut engine, "arigatpu.");
     let list = candidates_after_space(&mut engine);
     assert!(

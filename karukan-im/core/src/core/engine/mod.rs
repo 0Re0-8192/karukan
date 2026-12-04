@@ -21,6 +21,7 @@ mod mode;
 mod model;
 mod strategy;
 mod types;
+mod typo;
 
 pub use types::*;
 
@@ -201,6 +202,15 @@ pub struct InputMethodEngine {
     /// Live text with English words restored (see `english_mix`), set by
     /// `refresh_input_state` while the typed romaji leaves unparsable letters.
     english_live: Option<String>,
+    /// The keys as typed, beside `raw_keys` (the keys the composition was
+    /// built from), while slipped keys may still be put right (see `typo`).
+    /// `None`: not for this composition.
+    typed: Option<Vec<karukan_engine::typo::Keystroke>>,
+    /// Typed keys before this are never changed (typed again after a Backspace).
+    typo_frozen: usize,
+    /// What the keyboard said about the touch of the key being processed
+    /// (`process_key_with_alternatives`).
+    key_alternatives: Option<Vec<(char, f32)>>,
     /// F6-F10 / 無変換 cycle state: (key id, selected form index)
     fkey_cycle: Option<(u8, usize)>,
     /// The F-key whose cycle the last non-F-key press ended (see `corrections`)
@@ -255,6 +265,9 @@ impl InputMethodEngine {
             cut_hints: Vec::new(),
             raw_keys: String::new(),
             english_live: None,
+            typed: Some(Vec::new()),
+            typo_frozen: 0,
+            key_alternatives: None,
             fkey_cycle: None,
             fkey_committed: None,
             corrections: corrections::Corrections::default(),
@@ -366,6 +379,8 @@ impl InputMethodEngine {
         self.auto_breaks.clear();
         self.cut_hints.clear();
         self.raw_keys.clear();
+        self.typed = Some(Vec::new());
+        self.typo_frozen = 0;
         self.english_live = None;
         self.baked = Baked::default();
         self.shown_suggestions = CandidateList::default();

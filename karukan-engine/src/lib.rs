@@ -1,9 +1,11 @@
 pub mod dict;
 pub mod kana;
+pub mod kana_lm;
 pub mod kanji;
 pub mod learning;
 pub mod rewriter;
 pub mod romaji;
+pub mod typo;
 pub mod width;
 
 pub use dict::{Candidate as DictCandidate, DictEntry, Dictionary, LookupResult, PredictiveMatch};
@@ -11,6 +13,7 @@ pub use kana::{
     contains_kana, hiragana_to_katakana, is_pure_full_katakana, is_pure_hiragana,
     katakana_to_hiragana, normalize_nfkc,
 };
+pub use kana_lm::KanaLm;
 pub use kanji::{KanaKanjiConverter, ModelSource};
 pub use learning::{LearningCache, LearningConfig};
 pub use rewriter::{
