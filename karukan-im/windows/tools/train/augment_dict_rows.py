@@ -24,6 +24,10 @@ ap.add_argument("--extra", type=int, default=2)
 ap.add_argument("--max-cost", type=int, default=9500)
 ap.add_argument("--min-cost", type=int, default=0,
                 help="entries cheaper than this are left out of the choice: Mozc's cost 0 marks special entries (かく 各), not the usual word")
+ap.add_argument("--skip-affix", action="store_true",
+                help="a prefix or suffix (UniDic) is never the usual spelling; needs fugashi + unidic-lite")
+ap.add_argument("--affix-gap", type=int, default=1500,
+                help="with --skip-affix: the next entry stands in for a prefix/suffix only within this much cost")
 ap.add_argument("--seed", type=int, default=1)
 a = ap.parse_args()
 
@@ -40,7 +44,7 @@ def ok_surface(s):
     return not all(unicodedata.category(c)[0] in "PSZC" for c in s)
 
 
-best = {}       # reading (katakana) -> (cost, surface)
+entries = {}    # reading (katakana) -> [(cost, surface)]
 for p in sorted(glob.glob(os.path.join(a.mozc_dir, "mozc_dictionary*.txt"))):
     for line in open(p, encoding="utf-8"):
         f = line.rstrip("\n").split("\t")
@@ -49,9 +53,36 @@ for p in sorted(glob.glob(os.path.join(a.mozc_dir, "mozc_dictionary*.txt"))):
         cost = int(f[3])
         if cost > a.max_cost or cost < a.min_cost:
             continue
-        r = to_kata(f[0])
-        if r not in best or cost < best[r][0]:
-            best[r] = (cost, f[4])
+        entries.setdefault(to_kata(f[0]), []).append((cost, f[4]))
+
+if a.skip_affix:
+    # A prefix or a suffix never stands alone, so it is no reading's usual spelling, however often
+    # Mozc counts it: かく would be 各 (714, a prefix) rather than 書く (1451). The next entry takes its
+    # place only when it is nearly as common (--affix-gap); otherwise the reading gets nothing extra
+    # (など: 等 2077 is a suffix, and the next, 奈土 7582, is a place). UniDic tags a lone kanji affix
+    # reliably (各, 等, 大, 超); a lone kana word it often gets wrong (とる 助動詞, かえる 名詞), which is
+    # why only the affix test is asked of it.
+    import fugashi
+    tagger = fugashi.Tagger()
+    affix_cache = {}
+
+    def is_affix(s):
+        if s not in affix_cache:
+            toks = list(tagger(s))
+            affix_cache[s] = len(toks) == 1 and toks[0].feature.pos1 in ("接頭辞", "接尾辞")
+        return affix_cache[s]
+
+best = {}       # reading (katakana) -> (cost, surface)
+skipped = 0
+for r, cands in entries.items():
+    cands.sort()
+    if a.skip_affix and is_affix(cands[0][1]):
+        skipped += 1
+        free = [c for c in cands if not is_affix(c[1])]
+        if not free or free[0][0] - cands[0][0] > a.affix_gap:
+            continue
+        cands = free
+    best[r] = cands[0]
 
 rows = [line.rstrip("\n") for line in open(a.rows, encoding="utf-8") if line.strip()]
 have = set()
@@ -68,4 +99,5 @@ for r, (_, s) in best.items():
 random.Random(a.seed).shuffle(rows)
 with open(a.out, "w", encoding="utf-8", newline="\n") as f:
     f.write("\n".join(rows) + "\n")
-print(f"{len(best)} Mozc readings; {added} rows added ({kana} readings whose usual form is the kana itself); {len(rows)} rows -> {a.out}")
+print(f"{len(best)} Mozc readings ({skipped} whose cheapest entry was a prefix or suffix); {added} rows added "
+      f"({kana} readings whose usual form is the kana itself); {len(rows)} rows -> {a.out}")
