@@ -16,6 +16,7 @@ crate-type = ["cdylib"]
 karukan-im.workspace = true
 jni = "0.21"
 karukan-mozc.workspace = true
+serde_json.workspace = true
 
 # Link libc++ statically: Gboard does not ship libc++_shared.so.
 [target.'cfg(target_os = "android")'.dependencies]

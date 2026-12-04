@@ -6,6 +6,9 @@
 //!   returns the reply when karukan owns the input, or `null` to let Mozc run it.
 //! * `observe(command, mozcReply)` reports what Mozc answered; returns an amended reply or `null`.
 //! * `shadowCommand` / `shadowReply` / `shadowRevert` / `setHybrid`: the Mozc candidates added to karukan's (hybrid).
+//! * `learning(request)`: lists and edits what was learned, for the learning screen: a UTF-8
+//!   JSON `{"method": "learning_…", "params": {…}}` (the server's methods) returns the JSON
+//!   result, or `null` when it fails.
 #![cfg(target_os = "android")]
 
 use std::sync::Mutex;
@@ -13,7 +16,9 @@ use std::sync::Mutex;
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::jbyteArray;
+use karukan_mozc::bridge::Backend;
 use karukan_mozc::{Bridge, ImBackend};
+use serde_json::{Value, json};
 
 static BRIDGE: Mutex<Option<Bridge<ImBackend>>> = Mutex::new(None);
 
@@ -160,10 +165,34 @@ pub extern "system" fn Java_app_re0_extension_gboard_KarukanNative_setHybrid(
     on: jni::sys::jboolean,
 ) {
     let _ = std::panic::catch_unwind(|| {
-        if let Ok(mut g) = BRIDGE.lock() {
-            if let Some(b) = g.as_mut() {
-                b.set_hybrid(on != 0);
-            }
+        if let Ok(mut g) = BRIDGE.lock()
+            && let Some(b) = g.as_mut()
+        {
+            b.set_hybrid(on != 0);
         }
     });
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_re0_extension_gboard_KarukanNative_learning(
+    env: JNIEnv,
+    _class: JClass,
+    request: JByteArray,
+) -> jbyteArray {
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let request: Value = serde_json::from_slice(&bytes(&env, &request)).ok()?;
+        let method = request["method"].as_str()?;
+        if !method.starts_with("learning_") {
+            return None;
+        }
+        let params = request.get("params").cloned().unwrap_or_else(|| json!({}));
+        let result = BRIDGE
+            .lock()
+            .ok()?
+            .as_mut()?
+            .backend()
+            .call(method, params)?;
+        serde_json::to_vec(&result).ok()
+    }));
+    ret(&env, out.unwrap_or(None))
 }

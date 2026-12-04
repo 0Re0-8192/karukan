@@ -17,6 +17,11 @@
 //! | `set_surrounding_text` | [`SurroundingTextParams`]                | `{}`              |
 //! | `save_learning`        | `{}`                                     | `{}`              |
 //! | `status`               | `{}`                                     | [`StatusResult`]  |
+//! | `learning_list`        | `{}`                                     | `{"entries": []}` |
+//! | `learning_remove`      | [`LearnedPairParams`]                    | `{"changed"}`     |
+//! | `learning_edit`        | [`LearningEditParams`]                   | `{"changed"}`     |
+//! | `learning_export`      | `{}`                                     | `{"text": tsv}`   |
+//! | `learning_import`      | [`LearningImportParams`]                 | `{"taken"}`       |
 //!
 //! Keysyms are XKB keysym values (the same representation used by the
 //! fcitx5 FFI); the frontend is responsible for translating native key
@@ -126,6 +131,27 @@ pub struct SurroundingTextParams {
     pub text: String,
     /// Cursor position within `text`, in Unicode scalar values.
     pub cursor_pos: usize,
+}
+
+/// `learning_remove`, and the old pair of `learning_edit`.
+#[derive(Debug, Deserialize)]
+pub struct LearnedPairParams {
+    pub reading: String,
+    pub surface: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LearningEditParams {
+    pub reading: String,
+    pub surface: String,
+    pub new_reading: String,
+    pub new_surface: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LearningImportParams {
+    /// TSV in the learning file's format.
+    pub text: String,
 }
 
 // === Results ===

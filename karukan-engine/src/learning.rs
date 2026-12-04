@@ -5,7 +5,7 @@
 //! simple TSV file (`reading\tsurface\tfrequency\tlast_access`).
 
 use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, ErrorKind, Write};
+use std::io::{BufRead, ErrorKind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -87,12 +87,7 @@ impl LearningCache {
     /// Surfaces longer than `max_surface_chars` are skipped; see
     /// [`LearningConfig::max_surface_chars`] for why.
     pub fn record(&mut self, reading: &str, surface: &str) {
-        if reading.is_empty()
-            || surface.is_empty()
-            || reading.chars().any(|c| matches!(c, '\t' | '\n' | '\r'))
-            || surface.chars().any(|c| matches!(c, '\t' | '\n' | '\r'))
-            || surface.chars().count() > self.max_surface_chars
-        {
+        if !self.accepts(reading, surface) {
             return;
         }
         let now = now_unix();
@@ -138,6 +133,144 @@ impl LearningCache {
             self.dirty = true;
         }
         removed
+    }
+
+    /// Every learned `(reading, entry)`, the most recently used first.
+    pub fn all_entries(&self) -> Vec<(&str, &LearningEntry)> {
+        let mut all: Vec<(&str, &LearningEntry)> = self
+            .entries
+            .iter()
+            .flat_map(|(r, list)| list.iter().map(move |e| (r.as_str(), e)))
+            .collect();
+        all.sort_by(|a, b| {
+            b.1.last_access
+                .cmp(&a.1.last_access)
+                .then_with(|| a.0.cmp(b.0))
+                .then_with(|| a.1.surface.cmp(&b.1.surface))
+        });
+        all
+    }
+
+    /// Remove exactly the pair `(reading, surface)`, unlike
+    /// [`remove_suggestion`](Self::remove_suggestion)'s fan-out: for a list the
+    /// user edits entry by entry. Returns whether it was there.
+    pub fn remove_entry(&mut self, reading: &str, surface: &str) -> bool {
+        let Some(list) = self.entries.get_mut(reading) else {
+            return false;
+        };
+        let before = list.len();
+        list.retain(|e| e.surface != surface);
+        if list.len() == before {
+            return false;
+        }
+        if list.is_empty() {
+            self.entries.remove(reading);
+        }
+        self.removed
+            .insert((reading.to_string(), surface.to_string()));
+        self.dirty = true;
+        true
+    }
+
+    /// Re-spell the pair `(reading, surface)`, keeping its count and last use.
+    /// A pair already learned under the new spelling takes the larger count
+    /// and later use. Returns whether anything changed; false too when the old
+    /// pair is not there or the new one could not be learned.
+    pub fn edit_entry(
+        &mut self,
+        reading: &str,
+        surface: &str,
+        new_reading: &str,
+        new_surface: &str,
+    ) -> bool {
+        if !self.accepts(new_reading, new_surface)
+            || (reading == new_reading && surface == new_surface)
+        {
+            return false;
+        }
+        let Some(entry) = self
+            .entries
+            .get(reading)
+            .and_then(|list| list.iter().find(|e| e.surface == surface))
+            .cloned()
+        else {
+            return false;
+        };
+        self.remove_entry(reading, surface);
+        self.merge_entry(
+            new_reading,
+            LearningEntry {
+                surface: new_surface.to_string(),
+                ..entry
+            },
+        );
+        true
+    }
+
+    /// Take in the entries of TSV text in the file's format (an export): new
+    /// pairs are added, a pair already learned takes the larger count and later
+    /// use, so reading the same export twice changes nothing. Returns how many
+    /// lines were taken in.
+    pub fn import_tsv(&mut self, text: &str) -> usize {
+        let mut taken = 0;
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            if line.trim().is_empty() || line.trim_start().starts_with('#') {
+                continue;
+            }
+            let Some((reading, entry)) = parse_line(line) else {
+                continue;
+            };
+            if self.accepts(reading, &entry.surface) {
+                self.merge_entry(reading, entry);
+                taken += 1;
+            }
+        }
+        taken
+    }
+
+    /// The cache as TSV text, in the file's format.
+    pub fn to_tsv(&self) -> String {
+        let mut readings: Vec<&String> = self.entries.keys().collect();
+        readings.sort();
+        let mut out = String::from("# karukan learning cache v1\n");
+        for reading in readings {
+            if has_separator(reading) {
+                continue;
+            }
+            for e in &self.entries[reading] {
+                if !has_separator(&e.surface) {
+                    out.push_str(&format!(
+                        "{reading}\t{}\t{}\t{}\n",
+                        e.surface, e.frequency, e.last_access
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the pair can be learned: both non-empty, no field or line
+    /// separators, and the surface short enough.
+    fn accepts(&self, reading: &str, surface: &str) -> bool {
+        !reading.is_empty()
+            && !surface.is_empty()
+            && !has_separator(reading)
+            && !has_separator(surface)
+            && surface.chars().count() <= self.max_surface_chars
+    }
+
+    fn merge_entry(&mut self, reading: &str, entry: LearningEntry) {
+        self.removed
+            .remove(&(reading.to_string(), entry.surface.clone()));
+        let list = self.entries.entry(reading.to_string()).or_default();
+        match list.iter_mut().find(|e| e.surface == entry.surface) {
+            Some(e) => {
+                e.frequency = e.frequency.max(entry.frequency);
+                e.last_access = e.last_access.max(entry.last_access);
+            }
+            None => list.push(entry),
+        }
+        self.dirty = true;
     }
 
     /// Exact-match lookup: returns `(surface, score)` pairs sorted by score descending.
@@ -208,34 +341,15 @@ impl LearningCache {
             if line.trim().is_empty() || line.trim_start().starts_with('#') {
                 continue;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 4 {
+            let Some((reading, entry)) = parse_line(line) else {
                 continue;
-            }
-            let reading = parts[0];
-            let surface = parts[1];
-            if reading.is_empty() || surface.is_empty() {
-                continue;
-            }
-            let frequency: u32 = match parts[2].parse() {
-                Ok(v) => v,
-                Err(_) => continue,
             };
-            let last_access: u64 = match parts[3].parse() {
-                Ok(v) => v,
-                Err(_) => continue,
-            };
-
             let list = cache.entries.entry(reading.to_string()).or_default();
-            if let Some(existing) = list.iter_mut().find(|e| e.surface == surface) {
-                existing.frequency = existing.frequency.saturating_add(frequency);
-                existing.last_access = existing.last_access.max(last_access);
+            if let Some(existing) = list.iter_mut().find(|e| e.surface == entry.surface) {
+                existing.frequency = existing.frequency.saturating_add(entry.frequency);
+                existing.last_access = existing.last_access.max(entry.last_access);
             } else {
-                list.push(LearningEntry {
-                    surface: surface.to_string(),
-                    frequency,
-                    last_access,
-                });
+                list.push(entry);
             }
         }
 
@@ -264,43 +378,9 @@ impl LearningCache {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
         let tmp = path.with_file_name(tmp_name);
-        let write_result = (|| -> anyhow::Result<()> {
-            let file = std::fs::File::create(&tmp)?;
-            let mut writer = std::io::BufWriter::new(file);
-            writeln!(writer, "# karukan learning cache v1")?;
-
-            // Sort readings for deterministic output
-            let mut readings: Vec<&String> = self.entries.keys().collect();
-            readings.sort();
-
-            for reading in readings {
-                if reading.chars().any(|c| matches!(c, '\t' | '\n' | '\r')) {
-                    continue;
-                }
-                if let Some(entries) = self.entries.get(reading) {
-                    for entry in entries {
-                        if entry
-                            .surface
-                            .chars()
-                            .any(|c| matches!(c, '\t' | '\n' | '\r'))
-                        {
-                            continue;
-                        }
-                        writeln!(
-                            writer,
-                            "{}\t{}\t{}\t{}",
-                            reading, entry.surface, entry.frequency, entry.last_access
-                        )?;
-                    }
-                }
-            }
-
-            writer.flush()?;
-            Ok(())
-        })();
-        if let Err(err) = write_result {
+        if let Err(err) = std::fs::write(&tmp, self.to_tsv()) {
             let _ = std::fs::remove_file(&tmp);
-            return Err(err);
+            return Err(err.into());
         }
         // A reader (another server starting up) can hold the file for a moment, which
         // fails the replace on Windows: retry, then overwrite in place as a last resort.
@@ -446,6 +526,29 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Whether `s` holds a character that separates fields or lines in the file.
+fn has_separator(s: &str) -> bool {
+    s.chars().any(|c| matches!(c, '\t' | '\n' | '\r'))
+}
+
+/// One line of the file: `reading\tsurface\tfrequency\tlast_access`.
+fn parse_line(line: &str) -> Option<(&str, LearningEntry)> {
+    let mut parts = line.trim_end_matches(['\r', '\n']).split('\t');
+    let (reading, surface) = (parts.next()?, parts.next()?);
+    let frequency = parts.next()?.parse().ok()?;
+    let last_access = parts.next()?.parse().ok()?;
+    (!reading.is_empty() && !surface.is_empty()).then(|| {
+        (
+            reading,
+            LearningEntry {
+                surface: surface.to_string(),
+                frequency,
+                last_access,
+            },
+        )
+    })
 }
 
 #[cfg(test)]
@@ -811,5 +914,64 @@ mod tests {
         assert_eq!(entries[0].surface, "今日");
         assert_eq!(entries[0].frequency, 5);
         assert_eq!(entries[0].last_access, 200);
+    }
+
+    #[test]
+    fn all_entries_come_newest_first_and_one_pair_is_removed_exactly() {
+        let mut cache = cache_with(100);
+        cache.import_tsv("こん\t今\t1\t100\nこんばん\t今\t1\t300\nあす\t明日\t2\t200\n");
+        let order: Vec<(&str, &str)> = cache
+            .all_entries()
+            .iter()
+            .map(|(r, e)| (*r, e.surface.as_str()))
+            .collect();
+        assert_eq!(
+            order,
+            [("こんばん", "今"), ("あす", "明日"), ("こん", "今")]
+        );
+
+        // unlike remove_suggestion, the longer reading with the same surface stays
+        assert!(cache.remove_entry("こん", "今"));
+        assert!(!cache.remove_entry("こん", "今"));
+        assert_eq!(cache.entry_count(), 2);
+        assert_eq!(cache.lookup("こんばん")[0].0, "今");
+    }
+
+    #[test]
+    fn an_edit_keeps_the_count_and_survives_a_save() {
+        let file = NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), "きょう\t協\t7\t100\n").unwrap();
+        let mut cache = LearningCache::load(file.path(), config_with(100)).unwrap();
+        assert!(!cache.edit_entry("きょう", "協", "きょう", "協"));
+        assert!(!cache.edit_entry("きょう", "ない", "きょう", "今日"));
+        assert!(!cache.edit_entry("きょう", "協", "", "今日"));
+        assert!(cache.edit_entry("きょう", "協", "きょう", "今日"));
+        cache.save(file.path()).unwrap(); // the old pair must not come back from disk
+
+        let loaded = LearningCache::load(file.path(), config_with(100)).unwrap();
+        assert_eq!(loaded.entry_count(), 1);
+        let entry = &loaded.entries["きょう"][0];
+        assert_eq!(entry.surface, "今日");
+        assert_eq!((entry.frequency, entry.last_access), (7, 100));
+    }
+
+    #[test]
+    fn importing_an_export_twice_changes_nothing() {
+        let mut cache = cache_with(100);
+        cache.record("きょう", "今日");
+        cache.record("きょう", "今日");
+        let export = cache.to_tsv();
+
+        let mut other = cache_with(100);
+        other.record("あす", "明日");
+        assert_eq!(other.import_tsv(&format!("\u{feff}{export}bad line\n")), 1);
+        other.import_tsv(&export);
+        assert_eq!(other.entry_count(), 2);
+        assert_eq!(other.entries["きょう"][0].frequency, 2);
+
+        // a removed pair comes back when imported again
+        assert!(other.remove_entry("きょう", "今日"));
+        other.import_tsv(&export);
+        assert_eq!(other.entry_count(), 2);
     }
 }

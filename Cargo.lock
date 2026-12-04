@@ -1790,6 +1790,7 @@ dependencies = [
  "karukan-im",
  "karukan-mozc",
  "llama-cpp-2",
+ "serde_json",
 ]
 
 [[package]]
@@ -1862,6 +1863,7 @@ version = "0.1.0"
 dependencies = [
  "karukan-im",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

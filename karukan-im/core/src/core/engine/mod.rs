@@ -851,6 +851,12 @@ impl InputMethodEngine {
             .with_action(EngineAction::HideAuxText)
     }
 
+    /// The learning cache, for a frontend that lists and edits what was
+    /// learned. `None` when learning is off or not initialized.
+    pub fn learning_mut(&mut self) -> Option<&mut LearningCache> {
+        self.learning.as_mut()
+    }
+
     /// Save the learning cache to disk if it has unsaved changes.
     pub fn save_learning(&mut self) {
         if let Some(cache) = &mut self.learning

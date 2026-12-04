@@ -16,9 +16,11 @@ use crate::core::engine::{EngineAction, EngineConfig, EngineResult, InputMethodE
 use crate::core::keycode::{KeyEvent, Keysym};
 use crate::core::state::InputState;
 
+use karukan_engine::LearningCache;
 use protocol::{
-    Action, CandidateItem, InitResult, KeyResult, PROTOCOL_VERSION, PreeditAttr, ProcessKeyParams,
-    Request, Response, RpcError, SelectCandidateParams, StatusResult, SurroundingTextParams,
+    Action, CandidateItem, InitResult, KeyResult, LearnedPairParams, LearningEditParams,
+    LearningImportParams, PROTOCOL_VERSION, PreeditAttr, ProcessKeyParams, Request, Response,
+    RpcError, SelectCandidateParams, StatusResult, SurroundingTextParams,
 };
 
 /// JSON-RPC dispatcher owning the engine instance.
@@ -138,6 +140,8 @@ impl ImServer {
                 self.save_learning();
                 Ok(json!({}))
             }
+            "learning_list" | "learning_export" | "learning_remove" | "learning_edit"
+            | "learning_import" => self.handle_learning(method, params),
             "status" => {
                 let state = match self.engine.state() {
                     InputState::Empty => "empty",
@@ -156,6 +160,42 @@ impl ImServer {
                 format!("method not found: {other}"),
             )),
         }
+    }
+
+    /// List, export and change what was learned. A change is saved at once,
+    /// so it holds even if the process is killed right after.
+    fn handle_learning(&mut self, method: &str, params: Value) -> Result<Value, RpcError> {
+        let cache: &mut LearningCache = self.engine.learning_mut().ok_or_else(|| {
+            RpcError::new(RpcError::INIT_FAILED, "learning is off or not initialized")
+        })?;
+        let result = match method {
+            // [reading, surface, count, last use (Unix seconds)], newest first
+            "learning_list" => {
+                let entries: Vec<_> = cache
+                    .all_entries()
+                    .iter()
+                    .map(|(r, e)| json!([r, e.surface, e.frequency, e.last_access]))
+                    .collect();
+                return Ok(json!({ "entries": entries }));
+            }
+            "learning_export" => return Ok(json!({ "text": cache.to_tsv() })),
+            "learning_remove" => {
+                let p: LearnedPairParams = parse_params(params)?;
+                json!({ "changed": cache.remove_entry(&p.reading, &p.surface) })
+            }
+            "learning_edit" => {
+                let p: LearningEditParams = parse_params(params)?;
+                let changed =
+                    cache.edit_entry(&p.reading, &p.surface, &p.new_reading, &p.new_surface);
+                json!({ "changed": changed })
+            }
+            _ => {
+                let p: LearningImportParams = parse_params(params)?;
+                json!({ "taken": cache.import_tsv(&p.text) })
+            }
+        };
+        self.save_learning();
+        Ok(result)
     }
 
     fn handle_init(&mut self) -> Result<Value, RpcError> {
