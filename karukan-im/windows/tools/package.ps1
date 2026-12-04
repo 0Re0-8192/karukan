@@ -81,6 +81,13 @@ $lic = Join-Path $stage 'licenses'
 New-Item -ItemType Directory -Force (Join-Path $lic 'karukan'), (Join-Path $lic 'model') | Out-Null
 Copy-Item (Join-Path $root 'LICENSE-MIT'), (Join-Path $root 'LICENSE-APACHE') (Join-Path $lic 'karukan')
 Copy-Item (Join-Path $PSScriptRoot 'package\licenses\dict') $lic -Recurse
+# every crate and vendored library (llama.cpp, ...) built into the programs, and the data built in
+if (-not $env:CARGO_HOME -and (Test-Path 'D:\Tools\cargo-home')) { $env:CARGO_HOME = 'D:\Tools\cargo-home'; $env:PATH = "D:\Tools\cargo-home\bin;$env:PATH" }
+if (-not $env:RUSTUP_HOME -and (Test-Path 'D:\Tools\rustup')) { $env:RUSTUP_HOME = 'D:\Tools\rustup' }
+& python (Join-Path $root 'scripts\third_party_notices.py') --toolchain 1.96.0 --target x86_64-pc-windows-msvc `
+    -p karukan-tsf-loader -p karukan-tsf -p karukan-im -p karukan-setup --title 'karukan for Windows' `
+    -o (Join-Path $lic 'THIRD_PARTY_NOTICES.txt') | Out-Host
+if ($LASTEXITCODE -ne 0) { throw "third_party_notices.py failed: $LASTEXITCODE" }
 Copy-Item (Join-Path $SmallGguf 'README.md') (Join-Path $lic 'model\jinen-v2-small-karukan.md')
 Copy-Item (Join-Path $XsmallGguf 'README.md') (Join-Path $lic 'model\jinen-v2-xsmall-karukan.md')
 Copy-Item (Join-Path $PSScriptRoot 'package\README.txt') $stage
