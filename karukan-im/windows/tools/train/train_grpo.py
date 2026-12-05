@@ -27,14 +27,18 @@ ap.add_argument("--warmup", type=int, default=20)
 ap.add_argument("--beta", type=float, default=0.1, help="weight of KL(model || ref)")
 ap.add_argument("--temperature", type=float, default=1.0)
 ap.add_argument("--max-len", type=int, default=160)
-ap.add_argument("--micro", type=int, default=256, help="sequences per backward pass")
+ap.add_argument("--micro", type=int, default=64, help="sequences per backward pass")
+ap.add_argument("--gen-prompts", type=int, default=32, help="prompts sampled from at once")
 ap.add_argument("--device", default="cuda")
+ap.add_argument("--vram-gb", type=float, default=0, help="cap this process's VRAM (0: no cap)")
 ap.add_argument("--seed", type=int, default=1)
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 torch.manual_seed(a.seed)
 rng = random.Random(a.seed)
 dev = a.device
+if dev == "cuda" and a.vram_gb:
+    torch.cuda.set_per_process_memory_fraction(a.vram_gb / (torch.cuda.get_device_properties(0).total_memory / 2**30))
 EOS, PAD = 3, 1
 nfkc = lambda s: unicodedata.normalize("NFKC", s)
 tok = Tokenizer.from_file(os.path.join(a.model, "tokenizer.json"))
@@ -115,10 +119,15 @@ for step in range(1, a.steps + 1):
     new = int(max(n for _, _, n in batch) * 1.5) + 8
     ids = torch.tensor([[PAD] * (L - len(p)) + p for p, _, _ in batch], device=dev)
     att = torch.tensor([[0] * (L - len(p)) + [1] * len(p) for p, _, _ in batch], device=dev)
+    comp = []
     with torch.no_grad(), amp():
-        y = model.generate(ids, attention_mask=att, max_new_tokens=new, do_sample=True, temperature=a.temperature,
-                           top_k=0, top_p=1.0, num_return_sequences=a.group, eos_token_id=EOS, pad_token_id=PAD)
-    comp = y[:, L:].tolist()
+        for k in range(0, len(batch), a.gen_prompts):     # the K/V cache of all samples at once does not fit
+            y = model.generate(ids[k:k + a.gen_prompts], attention_mask=att[k:k + a.gen_prompts], max_new_tokens=new,
+                               do_sample=True, temperature=a.temperature, top_k=0, top_p=1.0,
+                               num_return_sequences=a.group, eos_token_id=EOS, pad_token_id=PAD)
+            comp += y[:, L:].tolist()
+    if dev == "cuda" and step % 10 == 0:
+        torch.cuda.empty_cache()      # padded lengths differ every step, and the freed blocks pile up
     seqs = []                                       # (prompt, completion, advantage)
     for i, (p, gold, _) in enumerate(batch):
         got = [reward(c, gold) for c in comp[i * a.group:(i + 1) * a.group]]
