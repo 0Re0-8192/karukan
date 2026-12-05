@@ -3,6 +3,7 @@
     <left_context><katakana input><output></s>
 
 (NFKC, no BOS: karukan tokenizes without special tokens.) Loss only on <output></s>.
+--zenz writes zenz-v3's own format instead (norm, prompt_ids), for a model measured on its own.
 Kind to a shared machine: VRAM capped (per-process fraction), GPU duty cycle capped
 (sleeps after each micro-step), pauses while other programs leave too little VRAM,
 and stops cleanly when the file STOP appears in the output directory.
@@ -50,7 +51,8 @@ ap.add_argument("--teacher", default=None, help="distil from this model (same to
 ap.add_argument("--kd-alpha", type=float, default=0.5, help="weight of the teacher term (the rest is the reference text)")
 ap.add_argument("--kd-temp", type=float, default=1.0, help="temperature both distributions are softened by")
 ap.add_argument("--typed-readings", action="store_true", help="read 決して as ケッシテ and 何か as ナニカ (TYPED_READINGS)")
-ap.add_argument("--pause-file", default="", help="the GPU waits while this file exists and was touched in the last 2 minutes (a watcher touches it while VR runs)")
+ap.add_argument("--zenz", action="store_true", help="train in zenz-v3's own prompt format, not the jinen one karukan builds")
+ap.add_argument("--pause-file",default="", help="the GPU waits while this file exists and was touched in the last 2 minutes (a watcher touches it while VR runs)")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 torch.set_num_threads(a.threads)
@@ -120,11 +122,24 @@ def typed_input(inp, out):
     return inp
 
 
+def norm(s):
+    """The text as the chosen format spells it. --zenz: no NFKC, and spaces full width (zenz's
+    vocabulary has no half-width one)."""
+    return s.replace(" ", "　").replace("\n", "").replace("\r", "") if a.zenz else nfkc(s)
+
+
+def prompt_ids(ctx, inp):
+    """(the context as encoded, the prompt's ids). zenz-v3's own prompt has no context tag without a
+    context, and takes the last 40 chars of one."""
+    ctx = norm(ctx)[-40:] if a.zenz else norm(ctx)
+    head = M_CTX if ctx or not a.zenz else []
+    return ctx, head + enc(ctx) + M_IN + enc(norm(inp)) + M_OUT
+
+
 def encode_row(r):
-    ctx = nfkc(r.get("left_context") or "")
     inp = typed_input(r["input"], r["output"]) if a.typed_readings else r["input"]
-    ids_p = M_CTX + enc(ctx) + M_IN + enc(nfkc(inp)) + M_OUT
-    ids_o = enc(nfkc(r["output"])) + [EOS]
+    ctx, ids_p = prompt_ids(r.get("left_context") or "", inp)
+    ids_o = enc(norm(r["output"])) + [EOS]
     if len(ids_p) + len(ids_o) > a.max_len:
         if len(ids_p) + len(ids_o) - len(enc(ctx)) > a.max_len or not ctx:
             return None
@@ -311,13 +326,13 @@ def evaluate():
     model.eval()
     ok, n = 0, min(100, len(held))
     for r in held[:n]:
-        p = M_CTX + enc(nfkc(r.get("left_context") or "")) + M_IN + enc(nfkc(r["input"])) + M_OUT
+        _, p = prompt_ids(r.get("left_context") or "", r["input"])
         x = torch.tensor([p], device=dev)
         with torch.autocast(dev, dtype=torch.bfloat16, enabled=(dev == "cuda")):
             y = model.generate(x, attention_mask=torch.ones_like(x), max_new_tokens=80, do_sample=False,
                                eos_token_id=EOS, pad_token_id=PAD)
         out = tok.decode(y[0, len(p):].tolist(), skip_special_tokens=True)
-        ok += out.strip() == nfkc(r["output"]).strip()
+        ok += out.strip() == norm(r["output"]).strip()
     model.train()
     return ok / max(1, n)
 
