@@ -39,6 +39,7 @@ ap.add_argument("--vram-gb", type=float, default=6.0)
 ap.add_argument("--duty", type=float, default=0.5, help="max share of wall time the GPU computes")
 ap.add_argument("--min-free-gb", type=float, default=2.0, help="pause while other programs leave less VRAM free")
 ap.add_argument("--save-min", type=float, default=20)
+ap.add_argument("--snapshot-at", type=int, nargs="*", default=[], help="also keep the model as it is at these steps, in OUT/step_N")
 ap.add_argument("--eval-every", type=int, default=500)
 ap.add_argument("--holdout-mine", type=int, default=300, help="first N rows of the `mine` source are never trained on")
 ap.add_argument("--seed", type=int, default=1)
@@ -401,6 +402,12 @@ while step < total:
     opt.step()
     opt.zero_grad(set_to_none=True)
     step += 1
+    if step in a.snapshot_at:
+        snap = os.path.join(a.out, f"step_{step}")
+        model.save_pretrained(snap)
+        for f in ("tokenizer.json", "tokenizer_config.json"):
+            open(os.path.join(snap, f), "wb").write(open(os.path.join(a.model, f), "rb").read())
+        log("snapshot", snap)
     if step % 20 == 0:
         loss_sum = float(loss_sum)
         el = time.time() - t_start
