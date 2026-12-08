@@ -49,12 +49,20 @@ const MAX_NEW_TOKENS: usize = 50;
 ///
 /// The prompt is NFKC-normalized: jinen models are trained on NFKC text and
 /// full-width ASCII in the context degrades accuracy. The special tokens
-/// (U+EE00–U+EE02) are unaffected by NFKC.
+/// (U+EE00–U+EE02) are unaffected by NFKC. When `context` is empty, the
+/// leading `CONTEXT_TOKEN` (`\u{ee02}`) is omitted to match training.
 pub fn build_jinen_prompt(katakana: &str, context: &str) -> String {
-    normalize_nfkc(&format!(
-        "{}{}{}{}{}",
-        CONTEXT_TOKEN, context, INPUT_START_TOKEN, katakana, OUTPUT_START_TOKEN
-    ))
+    if context.is_empty() {
+        normalize_nfkc(&format!(
+            "{}{}{}",
+            INPUT_START_TOKEN, katakana, OUTPUT_START_TOKEN
+        ))
+    } else {
+        normalize_nfkc(&format!(
+            "{}{}{}{}{}",
+            CONTEXT_TOKEN, context, INPUT_START_TOKEN, katakana, OUTPUT_START_TOKEN
+        ))
+    }
 }
 
 /// Clean model output by trimming whitespace.
@@ -125,6 +133,19 @@ impl KanaKanjiConverter {
         num_candidates: usize,
         deadline: Option<Instant>,
     ) -> Result<Vec<String>> {
+        self.convert_scored_within(reading, context, num_candidates, deadline)
+            .map(|v| v.into_iter().map(|(s, _)| s).collect())
+    }
+
+    /// Like [`Self::convert_within`], returning `(candidate, beam_score)` pairs.
+    /// For `num_candidates == 1` (greedy), the score is `0.0`.
+    pub fn convert_scored_within(
+        &self,
+        reading: &str,
+        context: &str,
+        num_candidates: usize,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<(String, f32)>> {
         // Convert hiragana to katakana (model expects katakana input)
         let katakana = hiragana_to_katakana(reading);
 
@@ -135,7 +156,7 @@ impl KanaKanjiConverter {
         let tokens = self.model.tokenize(&prompt)?;
         let eos = Some(self.model.eos_token_id().0);
 
-        let mut candidates = Vec::with_capacity(num_candidates);
+        let mut candidates: Vec<(String, f32)> = Vec::with_capacity(num_candidates);
 
         if num_candidates == 1 {
             // Single candidate: use greedy decoding (faster)
@@ -145,7 +166,7 @@ impl KanaKanjiConverter {
             let generated = &output_tokens[tokens.len()..];
             let text = self.model.decode(generated, true)?;
             if let Some(clean) = usable_output(&text) {
-                candidates.push(clean);
+                candidates.push((clean, 0.0));
             }
         } else {
             // Multiple candidates: use beam search
@@ -157,22 +178,40 @@ impl KanaKanjiConverter {
                 deadline,
             )?;
 
-            for (output_tokens, _score) in results {
+            for (output_tokens, score) in results {
                 let text = self.model.decode(&output_tokens, true)?;
                 if let Some(clean) = usable_output(&text)
-                    && !candidates.contains(&clean)
+                    && !candidates.iter().any(|(c, _)| c == &clean)
                 {
-                    candidates.push(clean);
+                    candidates.push((clean, score));
                 }
             }
         }
 
         // If no candidates, return the original reading
         if candidates.is_empty() {
-            candidates.push(reading.to_string());
+            candidates.push((reading.to_string(), f32::NEG_INFINITY));
         }
 
         Ok(candidates)
+    }
+
+    /// Score multiple candidate surfaces against `(reading, context)` using
+    /// a single shared prompt prefill, returning total log-probabilities
+    /// (higher = more likely in context).
+    pub fn score_candidates_within(
+        &self,
+        reading: &str,
+        context: &str,
+        candidates: &[String],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<f32>> {
+        let katakana = hiragana_to_katakana(reading);
+        let prompt = build_jinen_prompt(&katakana, context);
+        let tokens = self.model.tokenize(&prompt)?;
+        let eos = Some(self.model.eos_token_id().0);
+        self.model
+            .score_candidates_with_prefix(&tokens, candidates, eos, deadline)
     }
 
     /// Get a human-readable model name for display
@@ -267,8 +306,10 @@ mod tests {
         let (path, tok_path) = source.resolve().expect("Failed to download model");
         let model = LlamaCppModel::from_file(&path, &tok_path).expect("Failed to load model");
 
-        let prompt = build_jinen_prompt("テスト", "");
+        let prompt = build_jinen_prompt("テスト", "前の文");
         let tokens = model.tokenize(&prompt).expect("Failed to tokenize");
+        let no_ctx_prompt = build_jinen_prompt("テスト", "");
+        assert!(!no_ctx_prompt.contains(CONTEXT_TOKEN));
 
         let mut found_context = false;
         let mut found_input_start = false;

@@ -156,6 +156,70 @@ pub(super) fn watch() {
     });
 }
 
+/// Detect the number of high-performance ("big") cores on heterogeneous Linux/Android CPUs
+/// (e.g. Dimensity 900: 2x A78 + 6x A55) by inspecting cpufreq max frequencies.
+/// Returns `None` on homogeneous CPUs or platforms without sysfs cpufreq.
+#[cfg(target_os = "linux")]
+fn detect_big_cores() -> Option<u32> {
+    static BIG_CORES: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *BIG_CORES.get_or_init(|| {
+        let mut freqs = Vec::new();
+        for idx in 0..256 {
+            let path = format!("/sys/devices/system/cpu/cpu{idx}/cpufreq/cpuinfo_max_freq");
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                if idx == 0 {
+                    return None;
+                }
+                break;
+            };
+            if let Ok(khz) = text.trim().parse::<u64>() {
+                freqs.push(khz);
+            }
+        }
+        let max_freq = *freqs.iter().max()?;
+        let min_freq = *freqs.iter().min()?;
+        // Only treat as heterogeneous when max/min differ noticeably (>10%)
+        if max_freq == 0 || min_freq * 10 >= max_freq * 9 {
+            return None;
+        }
+        let threshold = max_freq * 9 / 10;
+        let big = freqs.iter().filter(|&&f| f >= threshold).count() as u32;
+        (big > 0).then_some(big)
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn detect_big_cores() -> Option<u32> {
+    None
+}
+
+/// Resolve `(n_threads_decode, n_threads_batch)` from an effective thread setting
+/// (where `0` means auto).
+///
+/// - When crowded (`effective == 1`), both decode and batch run on 1 thread to avoid
+///   barrier stalls.
+/// - When explicit (`effective > 0`), both use `effective`.
+/// - When auto (`effective == 0`):
+///   - On heterogeneous big.LITTLE CPUs, single-token decode uses only the big cores
+///     (avoiding A55 barrier stalls that slow decode by >30%), while prefill (`batch`)
+///     can use up to 2x big cores.
+///   - On desktop/homogeneous CPUs, decode uses 4 threads and prefill (`batch`) scales
+///     up to half the logical CPUs (capped at 8).
+pub(super) fn thread_pair(effective: u32) -> (u32, u32) {
+    if effective > 0 {
+        return (effective, effective);
+    }
+    let total = cpus().max(1);
+    if let Some(big) = detect_big_cores() {
+        let decode = big.clamp(1, 4);
+        let batch = (big.saturating_mul(2)).min(total).max(decode);
+        return (decode, batch);
+    }
+    let decode = LLAMA_DEFAULT_THREADS.min(total);
+    let batch = (total / 2).clamp(decode, 8).min(total);
+    (decode, batch)
+}
+
 /// The thread count for a conversion starting now: `configured` (0 =
 /// llama.cpp's default), or 1 while the machine is crowded.
 pub(super) fn threads_for(configured: u32) -> u32 {

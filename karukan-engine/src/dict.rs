@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 
+use memmap2::Mmap;
 use unicode_normalization::UnicodeNormalization;
 
 /// Errors that can occur during dictionary operations.
@@ -26,7 +28,8 @@ use yada::builder::DoubleArrayBuilder;
 use crate::kana::katakana_to_hiragana;
 
 const MAGIC: &[u8; 4] = b"KRKN";
-const VERSION: u32 = 1;
+const VERSION_V1: u32 = 1;
+const VERSION_V2: u32 = 2;
 
 /// A candidate surface form with its score.
 #[derive(Debug, Clone)]
@@ -42,24 +45,191 @@ pub struct DictEntry {
     pub candidates: Vec<Candidate>,
 }
 
-/// Result of a dictionary lookup, borrowing from the Dictionary.
+/// Result of a dictionary lookup, borrowing the reading from the Dictionary.
 #[derive(Debug)]
 pub struct LookupResult<'a> {
     pub reading: &'a str,
-    pub candidates: &'a [Candidate],
+    pub candidates: Vec<Candidate>,
 }
 
 /// A predictive match: a candidate whose reading extends the searched prefix.
 #[derive(Debug)]
 pub struct PredictiveMatch<'a> {
     pub reading: &'a str,
-    pub candidate: &'a Candidate,
+    pub candidate: Candidate,
+}
+
+/// Zero-copy slice view into an `Arc<Mmap>` for `yada::DoubleArray`.
+struct MmapSlice {
+    mmap: Arc<Mmap>,
+    start: usize,
+    end: usize,
+}
+
+impl std::ops::Deref for MmapSlice {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.mmap[self.start..self.end]
+    }
+}
+
+impl AsRef<[u8]> for MmapSlice {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.mmap[self.start..self.end]
+    }
+}
+
+enum DictBacking {
+    /// Heap-backed dictionary (used when building from JSON/TSV, merging, or loading legacy v1 files).
+    Owned {
+        trie: DoubleArray<Vec<u8>>,
+        entries: Vec<DictEntry>,
+    },
+    /// Zero-copy memory-mapped v2 dictionary (no heap allocation for trie or entries).
+    Mapped {
+        mmap: Arc<Mmap>,
+        trie: DoubleArray<MmapSlice>,
+        num_entries: usize,
+        offsets_start: usize,
+        blob_start: usize,
+    },
+}
+
+fn parse_mapped_reading(entry_bytes: &[u8]) -> Option<&str> {
+    if entry_bytes.len() < 2 {
+        return None;
+    }
+    let rlen = u16::from_le_bytes([entry_bytes[0], entry_bytes[1]]) as usize;
+    let end = 2usize.checked_add(rlen)?;
+    if end > entry_bytes.len() {
+        return None;
+    }
+    std::str::from_utf8(&entry_bytes[2..end]).ok()
+}
+
+fn parse_mapped_entry(entry_bytes: &[u8]) -> Option<(&str, Vec<Candidate>)> {
+    let reading = parse_mapped_reading(entry_bytes)?;
+    let mut pos = 2 + reading.len();
+    if pos + 2 > entry_bytes.len() {
+        return None;
+    }
+    let num_cands = u16::from_le_bytes([entry_bytes[pos], entry_bytes[pos + 1]]) as usize;
+    pos += 2;
+    let mut candidates = Vec::with_capacity(num_cands);
+    for _ in 0..num_cands {
+        if pos + 2 > entry_bytes.len() {
+            return None;
+        }
+        let slen = u16::from_le_bytes([entry_bytes[pos], entry_bytes[pos + 1]]) as usize;
+        pos += 2;
+        if pos + slen + 4 > entry_bytes.len() {
+            return None;
+        }
+        let surface = std::str::from_utf8(&entry_bytes[pos..pos + slen])
+            .ok()?
+            .to_string();
+        pos += slen;
+        let score = f32::from_le_bytes([
+            entry_bytes[pos],
+            entry_bytes[pos + 1],
+            entry_bytes[pos + 2],
+            entry_bytes[pos + 3],
+        ]);
+        pos += 4;
+        candidates.push(Candidate { surface, score });
+    }
+    Some((reading, candidates))
+}
+
+impl DictBacking {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Owned { entries, .. } => entries.len(),
+            Self::Mapped { num_entries, .. } => *num_entries,
+        }
+    }
+
+    #[inline]
+    fn mapped_entry_bytes(&self, idx: usize) -> Option<&[u8]> {
+        match self {
+            Self::Mapped {
+                mmap,
+                num_entries,
+                offsets_start,
+                blob_start,
+                ..
+            } => {
+                if idx >= *num_entries {
+                    return None;
+                }
+                let o0 = offsets_start + idx * 8;
+                let o1 = o0 + 8;
+                let s0 = u64::from_le_bytes(mmap[o0..o0 + 8].try_into().ok()?) as usize;
+                let s1 = u64::from_le_bytes(mmap[o1..o1 + 8].try_into().ok()?) as usize;
+                let abs0 = blob_start.checked_add(s0)?;
+                let abs1 = blob_start.checked_add(s1)?;
+                mmap.get(abs0..abs1)
+            }
+            Self::Owned { .. } => None,
+        }
+    }
+
+    #[inline]
+    fn reading_at(&self, idx: usize) -> Option<&str> {
+        match self {
+            Self::Owned { entries, .. } => entries.get(idx).map(|e| e.reading.as_str()),
+            Self::Mapped { .. } => parse_mapped_reading(self.mapped_entry_bytes(idx)?),
+        }
+    }
+
+    fn lookup_at(&self, idx: usize) -> Option<LookupResult<'_>> {
+        match self {
+            Self::Owned { entries, .. } => {
+                let entry = entries.get(idx)?;
+                Some(LookupResult {
+                    reading: &entry.reading,
+                    candidates: entry.candidates.clone(),
+                })
+            }
+            Self::Mapped { .. } => {
+                let (reading, candidates) = parse_mapped_entry(self.mapped_entry_bytes(idx)?)?;
+                Some(LookupResult {
+                    reading,
+                    candidates,
+                })
+            }
+        }
+    }
+
+    fn trie_exact(&self, key: &[u8]) -> Option<u32> {
+        match self {
+            Self::Owned { trie, .. } => trie.exact_match_search(key),
+            Self::Mapped { trie, .. } => trie.exact_match_search(key),
+        }
+    }
+
+    fn trie_common_prefix(&self, key: &[u8]) -> Vec<(u32, usize)> {
+        match self {
+            Self::Owned { trie, .. } => trie.common_prefix_search(key).collect(),
+            Self::Mapped { trie, .. } => trie.common_prefix_search(key).collect(),
+        }
+    }
+
+    fn trie_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned { trie, .. } => &trie.0,
+            Self::Mapped { trie, .. } => trie.0.as_ref(),
+        }
+    }
 }
 
 /// A double-array trie dictionary for kana-kanji conversion.
 pub struct Dictionary {
-    trie: DoubleArray<Vec<u8>>,
-    entries: Vec<DictEntry>,
+    backing: DictBacking,
 }
 
 // JSON deserialization types
@@ -76,6 +246,21 @@ struct JsonEntry {
 }
 
 impl Dictionary {
+    /// Number of reading entries in this dictionary.
+    pub fn len(&self) -> usize {
+        self.backing.len()
+    }
+
+    /// Whether the dictionary has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.backing.len() == 0
+    }
+
+    /// Returns true if this dictionary is backed by zero-copy `mmap` (v2 format).
+    pub fn is_mmap(&self) -> bool {
+        matches!(self.backing, DictBacking::Mapped { .. })
+    }
+
     /// Build a Dictionary from pre-sorted entries.
     ///
     /// Entries must already be sorted by `reading` bytes and deduplicated.
@@ -96,9 +281,11 @@ impl Dictionary {
             .map_err(|e| DictError::Format(format!("failed to build double-array trie: {e}")))?;
 
         Ok(Dictionary {
-            trie: DoubleArray::new(trie_bytes)
-                .map_err(|e| DictError::Format(format!("invalid double-array trie: {e}")))?,
-            entries,
+            backing: DictBacking::Owned {
+                trie: DoubleArray::new(trie_bytes)
+                    .map_err(|e| DictError::Format(format!("invalid double-array trie: {e}")))?,
+                entries,
+            },
         })
     }
 
@@ -136,61 +323,100 @@ impl Dictionary {
         Self::build_from_entries(entries)
     }
 
-    /// Save the dictionary to a binary file.
+    /// Save the dictionary to a binary file (v2 zero-copy mmap format).
     ///
-    /// Format:
+    /// Format v2:
     /// ```text
     /// [4B] magic "KRKN"
-    /// [4B] version (1u32 LE)
+    /// [4B] version (2u32 LE)
     /// [4B] trie_len (u32 LE)
     /// [trie_len B] trie bytes
     /// [4B] num_entries (u32 LE)
-    /// For each entry:
-    ///   [2B] reading_len (u16 LE)
-    ///   [reading_len B] reading (UTF-8)
-    ///   [2B] num_candidates (u16 LE)
-    ///   For each candidate:
-    ///     [2B] surface_len (u16 LE)
-    ///     [surface_len B] surface (UTF-8)
-    ///     [4B] score (f32 LE)
+    /// [8B * (num_entries + 1)] entry_offsets (u64 LE, relative to entry_blob start; last = total blob bytes)
+    /// [entry_blob]:
+    ///   For each entry:
+    ///     [2B] reading_len (u16 LE)
+    ///     [reading_len B] reading (UTF-8)
+    ///     [2B] num_candidates (u16 LE)
+    ///     For each candidate:
+    ///       [2B] surface_len (u16 LE)
+    ///       [surface_len B] surface (UTF-8)
+    ///       [4B] score (f32 LE)
     /// ```
     pub fn save(&self, path: impl AsRef<Path>) -> Result<()> {
         let file = File::create(path.as_ref())?;
         let mut w = BufWriter::new(file);
 
-        // Magic + version
+        // Magic + version 2
         w.write_all(MAGIC)?;
-        w.write_all(&VERSION.to_le_bytes())?;
+        w.write_all(&VERSION_V2.to_le_bytes())?;
 
         // Trie data
-        let trie_bytes: &[u8] = &self.trie.0;
+        let trie_bytes = self.backing.trie_bytes();
         let trie_len = u32::try_from(trie_bytes.len())
             .map_err(|_| DictError::Format("trie exceeds u32 length limit".to_string()))?;
         w.write_all(&trie_len.to_le_bytes())?;
         w.write_all(trie_bytes)?;
 
         // Entries
-        let num_entries = u32::try_from(self.entries.len())
+        let n = self.backing.len();
+        let num_entries = u32::try_from(n)
             .map_err(|_| DictError::Format("entry count exceeds u32 limit".to_string()))?;
         w.write_all(&num_entries.to_le_bytes())?;
-        for entry in &self.entries {
-            let reading_bytes = entry.reading.as_bytes();
-            let reading_len = u16::try_from(reading_bytes.len())
-                .map_err(|_| DictError::Format("reading exceeds u16 length limit".to_string()))?;
-            w.write_all(&reading_len.to_le_bytes())?;
-            w.write_all(reading_bytes)?;
 
-            let num_candidates = u16::try_from(entry.candidates.len())
-                .map_err(|_| DictError::Format("candidate count exceeds u16 limit".to_string()))?;
-            w.write_all(&num_candidates.to_le_bytes())?;
-            for cand in &entry.candidates {
-                let surface_bytes = cand.surface.as_bytes();
-                let surface_len = u16::try_from(surface_bytes.len()).map_err(|_| {
-                    DictError::Format("surface exceeds u16 length limit".to_string())
-                })?;
-                w.write_all(&surface_len.to_le_bytes())?;
-                w.write_all(surface_bytes)?;
-                w.write_all(&cand.score.to_le_bytes())?;
+        match &self.backing {
+            DictBacking::Mapped {
+                mmap,
+                offsets_start,
+                blob_start,
+                ..
+            } => {
+                // Fast copy directly from existing v2 mmap
+                let offsets_end = *blob_start;
+                w.write_all(&mmap[*offsets_start..offsets_end])?;
+                let last_off_pos = offsets_start + n * 8;
+                let blob_len =
+                    u64::from_le_bytes(mmap[last_off_pos..last_off_pos + 8].try_into().unwrap())
+                        as usize;
+                w.write_all(&mmap[*blob_start..*blob_start + blob_len])?;
+            }
+            DictBacking::Owned { entries, .. } => {
+                // First pass: write offset table
+                let mut offset: u64 = 0;
+                for entry in entries {
+                    w.write_all(&offset.to_le_bytes())?;
+                    let mut entry_size: u64 = 2 + entry.reading.len() as u64 + 2;
+                    for cand in &entry.candidates {
+                        entry_size += 2 + cand.surface.len() as u64 + 4;
+                    }
+                    offset += entry_size;
+                }
+                // Sentinel final offset
+                w.write_all(&offset.to_le_bytes())?;
+
+                // Second pass: write entry blob
+                for entry in entries {
+                    let reading_bytes = entry.reading.as_bytes();
+                    let reading_len = u16::try_from(reading_bytes.len()).map_err(|_| {
+                        DictError::Format("reading exceeds u16 length limit".to_string())
+                    })?;
+                    w.write_all(&reading_len.to_le_bytes())?;
+                    w.write_all(reading_bytes)?;
+
+                    let num_candidates = u16::try_from(entry.candidates.len()).map_err(|_| {
+                        DictError::Format("candidate count exceeds u16 limit".to_string())
+                    })?;
+                    w.write_all(&num_candidates.to_le_bytes())?;
+                    for cand in &entry.candidates {
+                        let surface_bytes = cand.surface.as_bytes();
+                        let surface_len = u16::try_from(surface_bytes.len()).map_err(|_| {
+                            DictError::Format("surface exceeds u16 length limit".to_string())
+                        })?;
+                        w.write_all(&surface_len.to_le_bytes())?;
+                        w.write_all(surface_bytes)?;
+                        w.write_all(&cand.score.to_le_bytes())?;
+                    }
+                }
             }
         }
 
@@ -199,28 +425,104 @@ impl Dictionary {
     }
 
     /// Load a dictionary from a binary file.
+    ///
+    /// Supports both v2 (zero-copy `mmap`, minimal RAM & instant startup) and legacy v1.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
-        let file = File::open(path.as_ref())?;
-        let mut r = BufReader::new(file);
+        let path = path.as_ref();
+        let mut file = File::open(path)?;
 
-        // Magic
-        let mut magic = [0u8; 4];
-        r.read_exact(&mut magic)?;
-        if &magic != MAGIC {
+        // Peek magic + version
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header)?;
+        if &header[0..4] != MAGIC {
             return Err(DictError::Format(
                 "invalid magic: expected KRKN".to_string(),
             ));
         }
+        let version = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
 
-        // Version
-        let mut buf4 = [0u8; 4];
-        r.read_exact(&mut buf4)?;
-        let version = u32::from_le_bytes(buf4);
-        if version != VERSION {
-            return Err(DictError::Format(format!("unsupported version: {version}")));
+        match version {
+            VERSION_V2 => Self::load_v2_mmap(file),
+            VERSION_V1 => Self::load_v1_owned(file),
+            _ => Err(DictError::Format(format!("unsupported version: {version}"))),
+        }
+    }
+
+    fn load_v2_mmap(file: File) -> Result<Self> {
+        // SAFETY: dict.bin is an immutable read-only dictionary asset on disk;
+        // karukan replaces dictionaries atomically via rename rather than in-place mutation.
+        let mmap = Arc::new(unsafe { Mmap::map(&file)? });
+        if mmap.len() < 16 {
+            return Err(DictError::Format("v2 dictionary too short".to_string()));
         }
 
-        // Trie
+        let trie_len = u32::from_le_bytes(mmap[8..12].try_into().unwrap()) as usize;
+        const MAX_TRIE_LEN: usize = 200 * 1024 * 1024;
+        if trie_len > MAX_TRIE_LEN || 12 + trie_len + 4 > mmap.len() {
+            return Err(DictError::Format(format!(
+                "invalid v2 trie_len: {trie_len}"
+            )));
+        }
+
+        let num_entries_pos = 12 + trie_len;
+        let num_entries = u32::from_le_bytes(
+            mmap[num_entries_pos..num_entries_pos + 4]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        const MAX_ENTRIES: usize = 10_000_000;
+        if num_entries > MAX_ENTRIES {
+            return Err(DictError::Format(format!(
+                "num_entries too large: {num_entries}"
+            )));
+        }
+
+        let offsets_start = num_entries_pos + 4;
+        let offsets_bytes = (num_entries + 1)
+            .checked_mul(8)
+            .ok_or_else(|| DictError::Format("offsets overflow".to_string()))?;
+        let blob_start = offsets_start
+            .checked_add(offsets_bytes)
+            .ok_or_else(|| DictError::Format("blob_start overflow".to_string()))?;
+        if blob_start > mmap.len() {
+            return Err(DictError::Format(
+                "v2 dictionary truncated in offsets".to_string(),
+            ));
+        }
+
+        let last_off_pos = offsets_start + num_entries * 8;
+        let blob_len =
+            u64::from_le_bytes(mmap[last_off_pos..last_off_pos + 8].try_into().unwrap()) as usize;
+        if blob_start.saturating_add(blob_len) > mmap.len() {
+            return Err(DictError::Format(
+                "v2 dictionary truncated in entry blob".to_string(),
+            ));
+        }
+
+        let trie_slice = MmapSlice {
+            mmap: Arc::clone(&mmap),
+            start: 12,
+            end: 12 + trie_len,
+        };
+        let trie = DoubleArray::new(trie_slice)
+            .map_err(|e| DictError::Format(format!("invalid double-array trie: {e}")))?;
+
+        Ok(Dictionary {
+            backing: DictBacking::Mapped {
+                mmap,
+                trie,
+                num_entries,
+                offsets_start,
+                blob_start,
+            },
+        })
+    }
+
+    fn load_v1_owned(file: File) -> Result<Self> {
+        let mut r = BufReader::new(file);
+        let mut buf4 = [0u8; 4];
+
+        // Trie (already consumed 8B magic+version)
         r.read_exact(&mut buf4)?;
         let trie_len = u32::from_le_bytes(buf4) as usize;
         const MAX_TRIE_LEN: usize = 100 * 1024 * 1024; // 100 MB
@@ -280,23 +582,20 @@ impl Dictionary {
         }
 
         Ok(Dictionary {
-            trie: DoubleArray::new(trie_bytes)
-                .map_err(|e| DictError::Format(format!("invalid double-array trie: {e}")))?,
-            entries,
+            backing: DictBacking::Owned {
+                trie: DoubleArray::new(trie_bytes)
+                    .map_err(|e| DictError::Format(format!("invalid double-array trie: {e}")))?,
+                entries,
+            },
         })
     }
 
     /// Common prefix search: returns all entries whose reading is a prefix of `input`.
     pub fn common_prefix_search(&self, input: &str) -> Vec<LookupResult<'_>> {
-        self.trie
-            .common_prefix_search(input.as_bytes())
-            .filter_map(|(value, _len)| {
-                let entry = self.entries.get(value as usize)?;
-                Some(LookupResult {
-                    reading: &entry.reading,
-                    candidates: &entry.candidates,
-                })
-            })
+        self.backing
+            .trie_common_prefix(input.as_bytes())
+            .into_iter()
+            .filter_map(|(value, _len)| self.backing.lookup_at(value as usize))
             .collect()
     }
 
@@ -306,17 +605,16 @@ impl Dictionary {
     /// Ranked ascending by `score + 500·ln(50·remaining_chars)`: scores are
     /// -500·log(p) costs, so demoting longer completions stays on the same
     /// scale and a common long word can still beat a rare short one.
-    /// Relies on `entries` being sorted by reading (the build invariant).
+    /// Relies on entries being sorted by reading (the build invariant).
     pub fn predictive_search(&self, prefix: &str, limit: usize) -> Vec<PredictiveMatch<'_>> {
         if prefix.is_empty() {
             return Vec::new();
         }
-        let pool: Vec<&DictEntry> = self
-            .entries_with_prefix(prefix)
-            .filter(|(_, e)| e.reading != prefix)
-            .map(|(_, e)| e)
+        let indices: Vec<usize> = self
+            .entry_indices_with_prefix(prefix)
+            .filter(|&idx| self.backing.reading_at(idx) != Some(prefix))
             .collect();
-        Self::rank_predictive(pool, prefix.chars().count(), limit)
+        self.rank_predictive(&indices, prefix.chars().count(), limit)
     }
 
     /// Predictive search narrowed by a still-unresolved romaji tail: the
@@ -331,46 +629,54 @@ impl Dictionary {
         limit: usize,
     ) -> Vec<PredictiveMatch<'_>> {
         let mut seen = HashSet::new();
-        let mut pool = Vec::new();
+        let mut indices = Vec::new();
         for expansion in expansions {
             let prefix = format!("{base}{expansion}");
-            for (index, entry) in self.entries_with_prefix(&prefix) {
+            for index in self.entry_indices_with_prefix(&prefix) {
                 if seen.insert(index) {
-                    pool.push(entry);
+                    indices.push(index);
                 }
             }
         }
-        Self::rank_predictive(pool, base.chars().count(), limit)
+        self.rank_predictive(&indices, base.chars().count(), limit)
     }
 
-    /// Entries whose reading starts with `prefix`, with their indices.
-    /// Relies on `entries` being sorted by reading (the build invariant).
-    fn entries_with_prefix<'s>(
-        &'s self,
-        prefix: &str,
-    ) -> impl Iterator<Item = (usize, &'s DictEntry)> + 's {
-        let start = self
-            .entries
-            .partition_point(|e| e.reading.as_str() < prefix);
+    /// Indices of entries whose reading starts with `prefix` via binary search.
+    /// Relies on entries being sorted by reading (the build invariant).
+    fn entry_indices_with_prefix<'s>(&'s self, prefix: &str) -> impl Iterator<Item = usize> + 's {
+        let n = self.backing.len();
+        let mut lo = 0usize;
+        let mut hi = n;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if self.backing.reading_at(mid).unwrap_or("") < prefix {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let start = lo;
         let prefix = prefix.to_string();
-        self.entries[start..]
-            .iter()
-            .enumerate()
-            .take_while(move |(_, e)| e.reading.starts_with(&prefix))
-            .map(move |(i, e)| (start + i, e))
+        (start..n).take_while(move |&idx| {
+            self.backing
+                .reading_at(idx)
+                .is_some_and(|r| r.starts_with(&prefix))
+        })
     }
 
     /// Rank predictive matches by `score + 500·ln(50·remaining_chars)`.
-    fn rank_predictive<'a>(
-        pool: Vec<&'a DictEntry>,
+    fn rank_predictive(
+        &self,
+        indices: &[usize],
         base_chars: usize,
         limit: usize,
-    ) -> Vec<PredictiveMatch<'a>> {
+    ) -> Vec<PredictiveMatch<'_>> {
         if limit == 0 {
             return Vec::new();
         }
-        let mut ranked: Vec<(f32, PredictiveMatch<'a>)> = pool
-            .into_iter()
+        let mut ranked: Vec<(f32, PredictiveMatch<'_>)> = indices
+            .iter()
+            .filter_map(|&idx| self.backing.lookup_at(idx))
             .flat_map(|entry| {
                 let remaining = entry
                     .reading
@@ -379,13 +685,11 @@ impl Dictionary {
                     .saturating_sub(base_chars)
                     .max(1) as f32;
                 let penalty = 500.0 * (50.0 * remaining).ln();
-                entry.candidates.iter().map(move |candidate| {
+                let reading = entry.reading;
+                entry.candidates.into_iter().map(move |candidate| {
                     (
                         candidate.score + penalty,
-                        PredictiveMatch {
-                            reading: &entry.reading,
-                            candidate,
-                        },
+                        PredictiveMatch { reading, candidate },
                     )
                 })
             })
@@ -397,12 +701,8 @@ impl Dictionary {
 
     /// Exact match search: returns the entry whose reading exactly matches `input`.
     pub fn exact_match_search(&self, input: &str) -> Option<LookupResult<'_>> {
-        let value = self.trie.exact_match_search(input.as_bytes())?;
-        let entry = self.entries.get(value as usize)?;
-        Some(LookupResult {
-            reading: &entry.reading,
-            candidates: &entry.candidates,
-        })
+        let value = self.backing.trie_exact(input.as_bytes())?;
+        self.backing.lookup_at(value as usize)
     }
 
     /// Write all entries in the dictionary to `writer` (for inspection/debugging).
@@ -410,16 +710,19 @@ impl Dictionary {
     /// Each line is tab-separated: `reading\tsurface\tscore`.
     /// Returns the total number of entries written.
     pub fn dump_all(&self, writer: &mut dyn std::io::Write) -> std::io::Result<usize> {
-        for entry in &self.entries {
-            for cand in &entry.candidates {
-                writeln!(
-                    writer,
-                    "{}\t{}\t{}",
-                    entry.reading, cand.surface, cand.score
-                )?;
+        let n = self.backing.len();
+        for idx in 0..n {
+            if let Some(entry) = self.backing.lookup_at(idx) {
+                for cand in entry.candidates {
+                    writeln!(
+                        writer,
+                        "{}\t{}\t{}",
+                        entry.reading, cand.surface, cand.score
+                    )?;
+                }
             }
         }
-        Ok(self.entries.len())
+        Ok(n)
     }
 
     /// Search entries by surface form (substring match).
@@ -427,10 +730,13 @@ impl Dictionary {
     /// Returns a list of (reading, surface, score) tuples where surface contains `query`.
     pub fn search_by_surface(&self, query: &str) -> Vec<(String, String, f32)> {
         let mut results = Vec::new();
-        for entry in &self.entries {
-            for cand in &entry.candidates {
-                if cand.surface.contains(query) {
-                    results.push((entry.reading.clone(), cand.surface.clone(), cand.score));
+        let n = self.backing.len();
+        for idx in 0..n {
+            if let Some(entry) = self.backing.lookup_at(idx) {
+                for cand in entry.candidates {
+                    if cand.surface.contains(query) {
+                        results.push((entry.reading.to_string(), cand.surface, cand.score));
+                    }
                 }
             }
         }
@@ -559,12 +865,15 @@ impl Dictionary {
         let mut reading_order: Vec<String> = Vec::new();
 
         for dict in dicts {
-            for entry in dict.entries {
-                if !merged.contains_key(&entry.reading) {
-                    reading_order.push(entry.reading.clone());
+            for idx in 0..dict.backing.len() {
+                if let Some(entry) = dict.backing.lookup_at(idx) {
+                    let reading = entry.reading.to_string();
+                    if !merged.contains_key(&reading) {
+                        reading_order.push(reading.clone());
+                    }
+                    let candidates = merged.entry(reading).or_default();
+                    extend_candidates_unique(candidates, entry.candidates);
                 }
-                let candidates = merged.entry(entry.reading).or_default();
-                extend_candidates_unique(candidates, entry.candidates);
             }
         }
 
@@ -764,9 +1073,9 @@ mod tests {
         let dict = Dictionary::build_from_json(json_file.path()).unwrap();
 
         // Readings should be converted to hiragana
-        assert!(dict.entries.iter().any(|e| e.reading == "きょう"));
-        assert!(dict.entries.iter().any(|e| e.reading == "きょうと"));
-        assert!(dict.entries.iter().any(|e| e.reading == "とうきょう"));
+        assert!(dict.exact_match_search("きょう").is_some());
+        assert!(dict.exact_match_search("きょうと").is_some());
+        assert!(dict.exact_match_search("とうきょう").is_some());
     }
 
     #[test]
@@ -879,6 +1188,8 @@ mod tests {
         dict.save(bin_file.path()).unwrap();
 
         let loaded = Dictionary::load(bin_file.path()).unwrap();
+        assert!(loaded.is_mmap(), "v2 dictionary should be memory-mapped");
+        assert_eq!(loaded.len(), 3);
 
         // Verify loaded dictionary works the same
         let result = loaded.exact_match_search("きょう").unwrap();
@@ -889,6 +1200,22 @@ mod tests {
 
         let results = loaded.common_prefix_search("きょうと");
         assert_eq!(results.len(), 2);
+
+        // Verify predictive search on mmap-backed v2 dictionary
+        let pred = loaded.predictive_search("きょう", 10);
+        assert_eq!(pred.len(), 1);
+        assert_eq!(pred[0].reading, "きょうと");
+        assert_eq!(pred[0].candidate.surface, "京都");
+
+        // Verify surface search & dump_all on mmap-backed v2 dictionary
+        let surf = loaded.search_by_surface("京都");
+        assert_eq!(surf.len(), 1);
+        assert_eq!(surf[0].0, "きょうと");
+
+        let mut dumped = Vec::new();
+        let count = loaded.dump_all(&mut dumped).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(String::from_utf8(dumped).unwrap().lines().count(), 4);
     }
 
     #[test]
@@ -1023,7 +1350,7 @@ col0,col1,col2,4500,今日,col5,col6,col7,col8,col9,col10,キョウ
         let dict = Dictionary::build_from_mozc_tsv(tsv_file.path()).unwrap();
 
         // Should have 3 readings
-        assert_eq!(dict.entries.len(), 3);
+        assert_eq!(dict.len(), 3);
 
         // Check exact match
         let result = dict.exact_match_search("きょう").unwrap();
@@ -1049,7 +1376,7 @@ col0,col1,col2,4500,今日,col5,col6,col7,col8,col9,col10,キョウ
         f.flush().unwrap();
 
         let dict = Dictionary::build_from_mozc_tsv(f.path()).unwrap();
-        assert_eq!(dict.entries.len(), 1);
+        assert_eq!(dict.len(), 1);
         assert_eq!(
             dict.exact_match_search("きょう").unwrap().candidates[0].surface,
             "今日"

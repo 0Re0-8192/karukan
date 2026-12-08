@@ -27,6 +27,7 @@ chrono.workspace = true
 # llama.cpp bindings for GGUF inference
 llama-cpp-2 = { version = "0.1", default-features = false, features = ["common"] }
 yada = "0.7"
+memmap2 = "0.9"
 
 # HuggingFace model download
 hf-hub = { version = "1.0", features = ["blocking"] }

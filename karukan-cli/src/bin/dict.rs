@@ -43,6 +43,16 @@ enum Commands {
         format: Option<String>,
     },
 
+    /// Convert an existing binary dictionary (v1 or v2) to the latest v2 zero-copy mmap format.
+    Convert {
+        /// Input binary dictionary file
+        input: PathBuf,
+
+        /// Output binary dictionary file (v2 format)
+        #[arg(short, long)]
+        output: PathBuf,
+    },
+
     /// Dictionary viewer and inspector (web UI + CLI search).
     ///
     /// Without CLI search options, launches a local web server with a search
@@ -183,9 +193,10 @@ async fn api_search(
             .common_prefix_search(&query)
             .into_iter()
             .flat_map(|result| {
-                result.candidates.iter().map(move |c| SearchResult {
-                    reading: result.reading.to_string(),
-                    surface: c.surface.clone(),
+                let reading = result.reading.to_string();
+                result.candidates.into_iter().map(move |c| SearchResult {
+                    reading: reading.clone(),
+                    surface: c.surface,
                     score: c.score,
                 })
             })
@@ -271,7 +282,7 @@ async fn run_view(
                 eprintln!("No entries found with reading prefix \"{}\"", query);
             } else {
                 for result in &results {
-                    for cand in result.candidates {
+                    for cand in &result.candidates {
                         println!("{}\t{}\t{}", result.reading, cand.surface, cand.score);
                     }
                 }
@@ -280,7 +291,7 @@ async fn run_view(
         } else {
             match dict.exact_match_search(query) {
                 Some(result) => {
-                    for cand in result.candidates {
+                    for cand in &result.candidates {
                         println!("{}\t{}\t{}", result.reading, cand.surface, cand.score);
                     }
                     eprintln!("({} candidates)", result.candidates.len());
@@ -312,6 +323,20 @@ async fn run_view(
     Ok(())
 }
 
+fn run_convert(input: PathBuf, output: PathBuf) -> Result<()> {
+    eprintln!("Loading {:?}...", input);
+    let dict = Dictionary::load(&input)?;
+    eprintln!(
+        "Loaded {} entries (mmap={}). Saving v2 format to {:?}...",
+        dict.len(),
+        dict.is_mmap(),
+        output
+    );
+    dict.save(&output)?;
+    eprintln!("Done.");
+    Ok(())
+}
+
 // --- main ---
 
 #[tokio::main]
@@ -324,6 +349,7 @@ async fn main() -> Result<()> {
             output,
             format,
         } => run_build(input, output, format),
+        Commands::Convert { input, output } => run_convert(input, output),
         Commands::View {
             dicts,
             port,

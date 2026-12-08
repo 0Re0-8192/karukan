@@ -123,6 +123,22 @@ struct GreedySession {
 // moving a context between threads when calls are serialized.
 unsafe impl Send for GreedySession {}
 
+/// Persistent unified-KV context for beam search so candidate generation
+/// avoids allocating and freeing tens of megabytes of KV and compute buffers
+/// on every conversion keypress.
+struct BeamSession {
+    /// Borrows the model next to it in [`LoadedModel`]; declared before
+    /// `model` so it drops first.
+    ctx: LlamaContext<'static>,
+    n_cells: u32,
+    n_seq: u32,
+    batch_cap: u32,
+    n_threads: u32,
+}
+
+// SAFETY: accessed only under `LoadedModel::beam_session` mutex.
+unsafe impl Send for BeamSession {}
+
 /// Whether a conversion given `deadline` has run out of time. Asked between
 /// decode calls — a call in progress cannot be interrupted, so a conversion
 /// overruns its deadline by at most one of them.
@@ -201,8 +217,11 @@ struct LoadedModel {
     /// one per field. Declared before `model` so it drops first — its
     /// context borrows the model next to it.
     greedy_session: Mutex<Option<GreedySession>>,
-    /// Never replaced after construction: `greedy_session` borrows it, and
-    /// the `Arc` this struct lives in keeps its address stable.
+    /// Persistent unified-KV context for beam search, also declared before
+    /// `model` so it drops before the borrowed `LlamaModel`.
+    beam_session: Mutex<Option<BeamSession>>,
+    /// Never replaced after construction: `greedy_session` and `beam_session`
+    /// borrow it, and the `Arc` this struct lives in keeps its address stable.
     model: LlamaModel,
     /// External HuggingFace tokenizer (always required).
     /// `tokenize()` and `decode()` use this instead of llama.cpp's built-in tokenizer.
@@ -211,6 +230,8 @@ struct LoadedModel {
     /// detokenizing: added tokens with `special: true`, minus the
     /// byte-fallback tokens (see [`is_byte_fallback_token`]).
     special_token_ids: HashSet<u32>,
+    /// Optional Medusa / MTP speculative draft heads loaded from `<model>.mtp`.
+    mtp: Option<super::mtp::MtpHeads>,
 }
 
 /// llama.cpp based model for GGUF inference
@@ -333,11 +354,46 @@ impl LlamaCppModel {
             .map(|(id, _)| id)
             .collect();
 
+        // Auto-discover optional `<model>.mtp` sidecar for lossless MTP speculative decoding.
+        let mut mtp_os = path.as_ref().as_os_str().to_os_string();
+        mtp_os.push(".mtp");
+        let mtp_path = std::path::PathBuf::from(mtp_os);
+        let mtp = if mtp_path.exists() {
+            match super::mtp::MtpHeads::load(&mtp_path) {
+                Ok(heads) if heads.d_model() == model.n_embd() as usize => {
+                    tracing::info!(
+                        "Loaded MTP sidecar {:?} ({} heads, d_model={})",
+                        mtp_path,
+                        heads.n_heads(),
+                        heads.d_model()
+                    );
+                    Some(heads)
+                }
+                Ok(heads) => {
+                    tracing::warn!(
+                        "Ignoring MTP sidecar {:?}: d_model mismatch ({} != {})",
+                        mtp_path,
+                        heads.d_model(),
+                        model.n_embd()
+                    );
+                    None
+                }
+                Err(e) => {
+                    tracing::warn!("Failed to load MTP sidecar {:?}: {}", mtp_path, e);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         Ok(LoadedModel {
             greedy_session: Mutex::new(None),
+            beam_session: Mutex::new(None),
             model,
             tokenizer,
             special_token_ids,
+            mtp,
         })
     }
 
@@ -350,6 +406,13 @@ impl LlamaCppModel {
     fn lock_greedy_session(&self) -> std::sync::MutexGuard<'_, Option<GreedySession>> {
         self.shared
             .greedy_session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn lock_beam_session(&self) -> std::sync::MutexGuard<'_, Option<BeamSession>> {
+        self.shared
+            .beam_session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     }
@@ -383,15 +446,11 @@ impl LlamaCppModel {
     }
 
     fn params_for(n_ctx: u32, n_threads: u32) -> LlamaContextParams {
-        let params = LlamaContextParams::default()
-            .with_n_ctx(Some(NonZeroU32::new(n_ctx).unwrap_or(NonZeroU32::MIN)));
-        if n_threads > 0 {
-            params
-                .with_n_threads(n_threads as i32)
-                .with_n_threads_batch(n_threads as i32)
-        } else {
-            params
-        }
+        let (decode_threads, batch_threads) = super::load::thread_pair(n_threads);
+        LlamaContextParams::default()
+            .with_n_ctx(Some(NonZeroU32::new(n_ctx).unwrap_or(NonZeroU32::MIN)))
+            .with_n_threads(decode_threads as i32)
+            .with_n_threads_batch(batch_threads as i32)
     }
 
     /// Tokenize a string using the external tokenizer
@@ -522,9 +581,14 @@ impl LlamaCppModel {
     /// n_ctx: unlike the one-shot paths this allocation happens once, not
     /// per conversion, so there is nothing to win by shrinking it.
     fn new_greedy_session(&self, n_threads: u32) -> Result<GreedySession> {
-        let params = Self::params_for(self.n_ctx, n_threads)
+        let mut params = Self::params_for(self.n_ctx, n_threads)
             .with_n_batch(self.n_ctx)
             .with_n_ubatch(self.n_ctx);
+        if self.shared.mtp.is_some() {
+            params = params
+                .with_embeddings(true)
+                .with_pooling_type(llama_cpp_2::context::params::LlamaPoolingType::None);
+        }
         let ctx = self.new_context(params)?;
         // SAFETY: the context borrows the model in `self.shared`, and the
         // session is stored only in that same `LoadedModel`. The `Arc` keeps
@@ -641,29 +705,92 @@ impl LlamaCppModel {
                 .map_err(inference_err)?;
         }
 
-        // Past the draft, token by token.
+        // Past the draft, token by token — or batched via MTP speculative
+        // decoding when a `.mtp` sidecar is attached to the model.
         let mut timed_out = false;
+        let mut last_embd_row = last_prompt_row + kept as i32;
         while let Some(token) = next {
             if out_of_time(deadline) {
                 timed_out = true;
                 break;
             }
             let pos = generated.len();
-            generated.push(token);
+            let remaining = (n + max_new_tokens).saturating_sub(pos);
+
+            // Build speculative batch: [token, mtp_draft_1, mtp_draft_2, ...]
+            let mut spec = Vec::with_capacity(4);
+            spec.push(token);
+            if remaining > 1
+                && let Some(mtp) = self.shared.mtp.as_ref()
+                && let Ok(h) = session.ctx.embeddings_ith(last_embd_row)
+            {
+                for d in mtp.predict_drafts(h) {
+                    if spec.len() >= remaining || self.is_eos_token(d, eos_token_id, model_eos) {
+                        break;
+                    }
+                    spec.push(d);
+                }
+            }
+
             batch.clear();
-            batch
-                .add(token, pos as i32, &[0], true)
-                .map_err(inference_err)?;
+            for (i, &tok) in spec.iter().enumerate() {
+                batch
+                    .add(tok, (pos + i) as i32, &[0], true)
+                    .map_err(inference_err)?;
+            }
             session.ctx.decode(&mut batch).map_err(inference_err)?;
             #[cfg(test)]
             {
                 session.decodes += 1;
             }
+
+            // Token 0 is already confirmed by the base model.
+            generated.push(spec[0]);
             if generated.len() - n >= max_new_tokens {
+                if spec.len() > 1 {
+                    session
+                        .ctx
+                        .kv_cache_seq_rm(0, Some((pos + 1) as u32), None)
+                        .map_err(inference_err)?;
+                }
                 break;
             }
-            let token = argmax_token(session.ctx.get_logits_ith(0));
-            next = (!self.is_eos_token(token, eos_token_id, model_eos)).then_some(token);
+
+            // Verify any speculative drafts against the base model's exact argmax.
+            let mut accepted = 1usize;
+            let mut picked = argmax_token(session.ctx.get_logits_ith(0));
+            let mut finished = self.is_eos_token(picked, eos_token_id, model_eos);
+            if !finished {
+                while accepted < spec.len() && picked == spec[accepted] {
+                    generated.push(spec[accepted]);
+                    let row = accepted as i32;
+                    accepted += 1;
+                    if generated.len() - n >= max_new_tokens {
+                        finished = true;
+                        break;
+                    }
+                    picked = argmax_token(session.ctx.get_logits_ith(row));
+                    if self.is_eos_token(picked, eos_token_id, model_eos) {
+                        finished = true;
+                        break;
+                    }
+                }
+            }
+
+            // Drop KV cells for any unaccepted draft tokens.
+            if accepted < spec.len() {
+                session
+                    .ctx
+                    .kv_cache_seq_rm(0, Some((pos + accepted) as u32), None)
+                    .map_err(inference_err)?;
+            }
+
+            if finished {
+                next = None;
+            } else {
+                last_embd_row = (accepted - 1) as i32;
+                next = Some(picked);
+            }
         }
 
         // Everything in `generated` has been decoded, on a timeout too, so
@@ -861,19 +988,69 @@ impl LlamaCppModel {
         // llama.cpp reserves for n_seq_max rows — so it must cover n_seq too.
         let batch_cap = input_len.max(n_seq) + BATCH_HEADROOM;
 
-        // One unified KV buffer for all slots. llama.cpp's default gives every
-        // sequence its own stream, where a cross-sequence copy is a memcpy of
-        // the whole K/V buffer of every layer; the beam permutation issues
-        // two of those per beam per step, and they cost more than the decode
-        // they follow. In a unified buffer a copy only tags the parent's
-        // cells with the child's id, so beams share their common prefix.
-        let mut ctx = self.new_context(
-            self.context_params_with_n_ctx(n_cells as u32)
-                .with_kv_unified(true)
-                .with_n_seq_max(n_seq.try_into().unwrap_or(u32::MAX))
-                .with_n_batch(batch_cap as u32)
-                .with_n_ubatch(batch_cap as u32),
-        )?;
+        let n_threads = self.threads();
+        let mut guard = self.lock_beam_session();
+        let needs_rebuild = guard.as_ref().is_none_or(|s| {
+            s.n_threads != n_threads
+                || s.n_cells < n_cells as u32
+                || s.n_seq < n_seq as u32
+                || s.batch_cap < batch_cap as u32
+        });
+        if needs_rebuild {
+            // Allocate with sensible floors so typical beam widths (3..8)
+            // never trigger repeated rebuilds across keystrokes.
+            let alloc_cells = (n_cells as u32).max(512);
+            let alloc_seq = (n_seq as u32).clamp(16, (MAX_BEAM_SIZE * 2) as u32);
+            let alloc_batch = (batch_cap as u32).max(128).max(alloc_seq);
+            let ctx = self.new_context(
+                Self::params_for(alloc_cells, n_threads)
+                    .with_kv_unified(true)
+                    .with_n_seq_max(alloc_seq)
+                    .with_n_batch(alloc_batch)
+                    .with_n_ubatch(alloc_batch),
+            )?;
+            // SAFETY: borrows `self.shared.model`; `beam_session` is declared
+            // before `model` in `LoadedModel` so it drops first.
+            let ctx: LlamaContext<'static> = unsafe { std::mem::transmute(ctx) };
+            *guard = Some(BeamSession {
+                ctx,
+                n_cells: alloc_cells,
+                n_seq: alloc_seq,
+                batch_cap: alloc_batch,
+                n_threads,
+            });
+        }
+        let session = guard.as_mut().expect("beam session initialized above");
+        session.ctx.clear_kv_cache();
+        let result = self.run_beam_search(
+            &mut session.ctx,
+            input_tokens,
+            max_new_tokens,
+            eos_token_id,
+            model_eos,
+            beam_size,
+            batch_cap,
+            deadline,
+        );
+        if matches!(result, Err(ref e) if !matches!(e, KanjiError::Timeout)) {
+            *guard = None;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_beam_search(
+        &self,
+        ctx: &mut LlamaContext<'_>,
+        input_tokens: &[LlamaToken],
+        max_new_tokens: usize,
+        eos_token_id: Option<i32>,
+        model_eos: LlamaToken,
+        beam_size: usize,
+        batch_cap: usize,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<(Vec<LlamaToken>, f32)>> {
+        let input_len = input_tokens.len();
 
         // Step 1: decode the prompt once into slot 0 and read its logits.
         let mut batch = LlamaBatch::new(batch_cap, 1);
@@ -950,7 +1127,7 @@ impl LlamaCppModel {
             }
 
             let parents: Vec<usize> = next.iter().map(|(parent, _)| *parent).collect();
-            Self::permute_beam_kv(&mut ctx, &parents, beam_size)?;
+            Self::permute_beam_kv(ctx, &parents, beam_size)?;
 
             beams = next.drain(..).map(|(_, beam)| beam).collect();
         }
@@ -1247,6 +1424,169 @@ impl LlamaCppModel {
     /// Get the EOS token ID from the model
     pub fn eos_token_id(&self) -> LlamaToken {
         self.shared.model.vocab().eos()
+    }
+
+    /// Score multiple candidate strings given `prompt_tokens` by decoding the
+    /// prompt once into the shared unified-KV `BeamSession` and evaluating each
+    /// candidate's log-probability `sum_i log P(tok_i | prompt, tok_<i)`
+    /// (including `eos_token_id` when provided).
+    ///
+    /// Returns one log-probability per candidate in the same order (higher is
+    /// better; `f32::NEG_INFINITY` for empty/unusable candidates).
+    pub fn score_candidates_with_prefix(
+        &self,
+        prompt_tokens: &[LlamaToken],
+        candidates: &[String],
+        eos_token_id: Option<i32>,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<f32>> {
+        if prompt_tokens.is_empty() || candidates.is_empty() {
+            return Ok(vec![f32::NEG_INFINITY; candidates.len()]);
+        }
+
+        let eos_tok = eos_token_id
+            .map(LlamaToken)
+            .unwrap_or_else(|| self.shared.model.vocab().eos());
+
+        let mut cand_seqs: Vec<Vec<LlamaToken>> = Vec::with_capacity(candidates.len());
+        let mut max_cand_len = 0usize;
+        for c in candidates {
+            let mut toks = self.tokenize(c)?;
+            if !toks.is_empty() {
+                toks.push(eos_tok);
+            }
+            max_cand_len = max_cand_len.max(toks.len());
+            cand_seqs.push(toks);
+        }
+        if max_cand_len == 0 {
+            return Ok(vec![f32::NEG_INFINITY; candidates.len()]);
+        }
+
+        let n_seq = candidates.len().min(MAX_BEAM_SIZE);
+        let input_len = prompt_tokens.len();
+        let n_cells = input_len + n_seq * max_cand_len + KV_HEADROOM_CELLS;
+        let batch_cap = input_len.max(n_seq) + BATCH_HEADROOM;
+        let n_threads = self.threads();
+
+        let mut guard = self.lock_beam_session();
+        let needs_rebuild = guard.as_ref().is_none_or(|s| {
+            s.n_threads != n_threads
+                || s.n_cells < n_cells as u32
+                || s.n_seq < n_seq as u32
+                || s.batch_cap < batch_cap as u32
+        });
+        if needs_rebuild {
+            let alloc_cells = (n_cells as u32).max(512);
+            let alloc_seq = (n_seq as u32).clamp(16, (MAX_BEAM_SIZE * 2) as u32);
+            let alloc_batch = (batch_cap as u32).max(128).max(alloc_seq);
+            let ctx = self.new_context(
+                Self::params_for(alloc_cells, n_threads)
+                    .with_kv_unified(true)
+                    .with_n_seq_max(alloc_seq)
+                    .with_n_batch(alloc_batch)
+                    .with_n_ubatch(alloc_batch),
+            )?;
+            let ctx: LlamaContext<'static> = unsafe { std::mem::transmute(ctx) };
+            *guard = Some(BeamSession {
+                ctx,
+                n_cells: alloc_cells,
+                n_seq: alloc_seq,
+                batch_cap: alloc_batch,
+                n_threads,
+            });
+        }
+        let session = guard.as_mut().expect("beam session initialized above");
+        session.ctx.clear_kv_cache();
+
+        let result = Self::run_score_candidates(
+            &mut session.ctx,
+            prompt_tokens,
+            &cand_seqs[..n_seq],
+            batch_cap,
+            deadline,
+        );
+        if matches!(result, Err(ref e) if !matches!(e, KanjiError::Timeout)) {
+            *guard = None;
+        }
+        let mut scores = result?;
+        scores.resize(candidates.len(), f32::NEG_INFINITY);
+        Ok(scores)
+    }
+
+    fn run_score_candidates(
+        ctx: &mut LlamaContext<'_>,
+        prompt_tokens: &[LlamaToken],
+        cand_seqs: &[Vec<LlamaToken>],
+        batch_cap: usize,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<f32>> {
+        let n_seq = cand_seqs.len();
+        let input_len = prompt_tokens.len();
+        let mut scores = vec![0.0f32; n_seq];
+
+        // Step 1: decode prompt once into slot 0 and copy prefix to 1..n_seq.
+        let mut batch = LlamaBatch::new(batch_cap, 1);
+        for (i, token) in prompt_tokens.iter().enumerate() {
+            batch
+                .add(*token, i as i32, &[0], i == input_len - 1)
+                .map_err(inference_err)?;
+        }
+        ctx.decode(&mut batch).map_err(inference_err)?;
+
+        let prompt_logits = ctx.get_logits();
+        let prompt_lse = log_sum_exp(prompt_logits);
+        for (slot, seq) in cand_seqs.iter().enumerate() {
+            if let Some(&first_tok) = seq.first() {
+                let idx = first_tok.0 as usize;
+                if idx < prompt_logits.len() {
+                    scores[slot] += prompt_logits[idx] - prompt_lse;
+                } else {
+                    scores[slot] = f32::NEG_INFINITY;
+                }
+            } else {
+                scores[slot] = f32::NEG_INFINITY;
+            }
+        }
+        for slot in 1..n_seq {
+            ctx.copy_kv_cache_seq(0, slot as i32, None, None)
+                .map_err(inference_err)?;
+        }
+
+        // Step 2: evaluate remaining tokens across all candidates in lockstep.
+        let max_len = cand_seqs.iter().map(Vec::len).max().unwrap_or(0);
+        for step in 0..max_len.saturating_sub(1) {
+            if out_of_time(deadline) {
+                return Err(KanjiError::Timeout);
+            }
+            batch.clear();
+            let mut active_slots = Vec::new();
+            for (slot, seq) in cand_seqs.iter().enumerate() {
+                if step + 1 < seq.len() && scores[slot].is_finite() {
+                    let pos = (input_len + step) as i32;
+                    batch
+                        .add(seq[step], pos, &[slot as i32], true)
+                        .map_err(inference_err)?;
+                    active_slots.push(slot);
+                }
+            }
+            if active_slots.is_empty() {
+                break;
+            }
+            ctx.decode(&mut batch).map_err(inference_err)?;
+
+            for (row, &slot) in active_slots.iter().enumerate() {
+                let logits = ctx.get_logits_ith(row as i32);
+                let lse = log_sum_exp(logits);
+                let next_tok = cand_seqs[slot][step + 1].0 as usize;
+                if next_tok < logits.len() {
+                    scores[slot] += logits[next_tok] - lse;
+                } else {
+                    scores[slot] = f32::NEG_INFINITY;
+                }
+            }
+        }
+
+        Ok(scores)
     }
 }
 
@@ -1867,5 +2207,28 @@ mod kv_reuse_tests {
             &[beam(-10.5)],
             3
         ));
+    }
+
+    #[test]
+    fn score_candidates_with_prefix_prefers_contextual_homophone() {
+        let Some(model) = load_model() else {
+            eprintln!("model unavailable, skipping");
+            return;
+        };
+        let eos = Some(model.eos_token_id().0);
+        let prompt = build_jinen_prompt("ハシ", "ごはんをたべるための");
+        let tokens = model.tokenize(&prompt).expect("tokenize failed");
+        let cands = vec!["橋".to_string(), "箸".to_string(), "端".to_string()];
+        let scores = model
+            .score_candidates_with_prefix(&tokens, &cands, eos, None)
+            .expect("scoring failed");
+        assert_eq!(scores.len(), 3);
+        assert!(scores.iter().all(|s| s.is_finite()));
+        assert!(
+            scores[1] > scores[0],
+            "expected 箸 ({}) > 橋 ({}) in eating context",
+            scores[1],
+            scores[0]
+        );
     }
 }
