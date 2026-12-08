@@ -248,6 +248,7 @@ impl InputMethodEngine {
                 romaji: RomajiConverter::new(),
                 kanji: None,
                 light_kanji: None,
+                rerank_kanji: None,
                 rewriters: RewriterChain::default_chain(),
                 date: DateRewriter::new(karukan_engine::DateConfig::default()),
             },

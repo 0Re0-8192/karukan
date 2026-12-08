@@ -15,6 +15,7 @@ use std::collections::HashMap;
 pub(in crate::core) enum ModelRole {
     Main,
     Light,
+    Rerank,
 }
 
 /// Everything that determines a model conversion's output.

@@ -7,7 +7,7 @@ use karukan_engine::{
     RomajiConverter, SymbolStyle, WidthRules,
 };
 
-use crate::config::settings::{CandidateWindow, SpaceStyle, StrategyMode};
+use crate::config::settings::{CandidateWindow, RerankMode, SpaceStyle, StrategyMode};
 
 use super::super::candidate::CandidateList;
 use super::super::preedit::Preedit;
@@ -109,6 +109,12 @@ pub struct EngineConfig {
     pub timeout_ms: u64,
     /// Conversion strategy mode (adaptive, light, main)
     pub strategy: StrategyMode,
+    /// Selective 2-stage rerank mode (off, space, all)
+    pub rerank_mode: RerankMode,
+    /// Confidence margin threshold below which rerank triggers
+    pub rerank_tau: f32,
+    /// Blend weight for rerank model score: (1 - w) * fast + w * rerank
+    pub rerank_weight: f32,
     /// Show the detailed aux line (Ctrl+Shift+V toggles it).
     pub verbose: bool,
     /// Whether live conversion is enabled at engine startup
@@ -156,6 +162,9 @@ impl EngineConfig {
             max_latency_ms: settings.conversion.max_latency_ms,
             timeout_ms: settings.conversion.timeout_ms,
             strategy: settings.conversion.strategy,
+            rerank_mode: settings.conversion.rerank_mode,
+            rerank_tau: settings.conversion.rerank_tau,
+            rerank_weight: settings.conversion.rerank_weight,
             verbose: settings.display.verbose,
             live_conversion: settings.conversion.live_conversion,
             english_mix: settings.conversion.english_mix,
@@ -187,6 +196,9 @@ impl Default for EngineConfig {
             max_latency_ms: 100,
             timeout_ms: 500,
             strategy: StrategyMode::default(),
+            rerank_mode: RerankMode::default(),
+            rerank_tau: 1.5,
+            rerank_weight: 0.7,
             verbose: false,
             live_conversion: false,
             english_mix: true,
@@ -210,6 +222,8 @@ pub(in crate::core) struct Converters {
     pub kanji: Option<KanaKanjiConverter>,
     /// Light model for beam search
     pub light_kanji: Option<KanaKanjiConverter>,
+    /// Optional larger model for selective 2-stage reranking
+    pub rerank_kanji: Option<KanaKanjiConverter>,
     /// Candidate rewriters (half-width katakana, symbol variants)
     pub rewriters: RewriterChain,
     /// Date/time phrase rewriter. Held beside the chain, not in it, so its
@@ -395,6 +409,8 @@ pub(in crate::core) struct ConversionMetrics {
     pub process_key_ms: u64,
     /// Display name of the model used for the last conversion
     pub model_name: String,
+    /// Set when the last model conversion actually applied selective reranking
+    pub rerank_applied: bool,
     /// Adaptive flag: set when the main model exceeded max_latency_ms
     /// Reset when a new word begins (Empty state)
     pub adaptive_use_light_model: bool,

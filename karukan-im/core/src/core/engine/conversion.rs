@@ -215,21 +215,36 @@ impl InputMethodEngine {
             && prev_suggest_text != reading
             && !seen.contains(&prev_suggest_text)
         {
-            // the head is then this text, so its numbers the other way go
-            // right behind it, not behind the model's own first answer
-            // (a learned twin keeps its place and stays deletable)
-            if let Some(variant) = self.numeral_variant(&prev_suggest_text, &reading)
-                && !candidates
+            if self.metrics.rerank_applied {
+                // Selective reranking promoted a better candidate for this Space
+                // conversion: keep the reranked head at index 0 and place the
+                // prior live text after the model candidates instead of ahead.
+                let insert_at = candidates
                     .iter()
-                    .any(|c| c.text == variant.text && c.source == CandidateSource::Learning)
-            {
-                candidates.retain(|c| c.text != variant.text);
-                candidates.insert(0, variant);
+                    .rposition(|c| c.source == CandidateSource::Model)
+                    .map(|i| i + 1)
+                    .unwrap_or(candidates.len());
+                candidates.insert(
+                    insert_at,
+                    AnnotatedCandidate::new(prev_suggest_text, CandidateSource::Model),
+                );
+            } else {
+                // the head is then this text, so its numbers the other way go
+                // right behind it, not behind the model's own first answer
+                // (a learned twin keeps its place and stays deletable)
+                if let Some(variant) = self.numeral_variant(&prev_suggest_text, &reading)
+                    && !candidates
+                        .iter()
+                        .any(|c| c.text == variant.text && c.source == CandidateSource::Learning)
+                {
+                    candidates.retain(|c| c.text != variant.text);
+                    candidates.insert(0, variant);
+                }
+                candidates.insert(
+                    0,
+                    AnnotatedCandidate::new(prev_suggest_text, CandidateSource::Model),
+                );
             }
-            candidates.insert(
-                0,
-                AnnotatedCandidate::new(prev_suggest_text, CandidateSource::Model),
-            );
         }
 
         if candidates.is_empty() {
@@ -470,6 +485,19 @@ impl InputMethodEngine {
                 ));
             }
         } else {
+            // Rescue/rerank dictionary candidates when the model surrenders to
+            // pure kana (e.g. アマゾン / プロックスモックス) or when short
+            // contextual homophones can be disambiguated via prefix NLL.
+            let rescued = self.rescue_with_system_dict(
+                reading,
+                &hiragana,
+                &katakana,
+                &candidates,
+                &system_exact,
+            );
+            for (text, source) in rescued {
+                builder.push(AnnotatedCandidate::new(text, source));
+            }
             for text in candidates {
                 builder.push(AnnotatedCandidate::new(text, CandidateSource::Model));
             }
@@ -572,6 +600,111 @@ impl InputMethodEngine {
         }
 
         builder.into_candidates()
+    }
+
+    /// Rescue/promote system dictionary candidates when:
+    /// 1. The model surrendered to literal kana (`reading` or `katakana`) while
+    ///    `system_exact` has ASCII/proper-noun/kanji entries (e.g. `Proxmox`,
+    ///    `Amazon`, `.NET`, `1人`, `2桁`), or
+    /// 2. `reading` is a short homophone (`<= 6` chars) with left context and
+    ///    a top `system_exact` candidate scores higher under prefix NLL by a
+    ///    clear margin (> 0.5 log-prob).
+    fn rescue_with_system_dict(
+        &self,
+        reading: &str,
+        hiragana: &str,
+        katakana: &str,
+        model_candidates: &[String],
+        system_exact: &[AnnotatedCandidate],
+    ) -> Vec<(String, CandidateSource)> {
+        let Some(top1) = model_candidates.first() else {
+            return Vec::new();
+        };
+        if system_exact.is_empty() {
+            return Vec::new();
+        }
+
+        let is_kana_surrender = top1 == hiragana || top1 == katakana;
+        let has_ascii_or_digit = |s: &str| s.chars().any(|c| c.is_ascii_alphanumeric());
+        let is_non_kana = |s: &str| {
+            !karukan_engine::is_pure_hiragana(s) && !karukan_engine::is_pure_full_katakana(s)
+        };
+
+        // Case 1: Model surrendered to literal kana, and dict has ASCII/proper/kanji options.
+        if is_kana_surrender {
+            let mut pool: Vec<String> = Vec::with_capacity(5);
+            pool.push(top1.clone());
+            for ac in system_exact {
+                if !model_candidates.contains(&ac.text)
+                    && (has_ascii_or_digit(&ac.text) || is_non_kana(&ac.text))
+                {
+                    pool.push(ac.text.clone());
+                    if pool.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+            if pool.len() <= 1 {
+                return Vec::new();
+            }
+            // If an LLM scorer is active, let context NLL pick; otherwise fall
+            // back to promoting the top ASCII/non-kana dictionary candidate
+            // right ahead of the literal kana surrender.
+            if let Some(scores) = self.score_dict_candidates(reading, &pool) {
+                let top_score = scores[0];
+                let mut ranked: Vec<(String, f32)> = pool
+                    .iter()
+                    .skip(1)
+                    .zip(scores.iter().skip(1))
+                    .filter(|(_, sc)| sc.is_finite() && **sc > top_score + 0.25)
+                    .map(|(txt, &sc)| (txt.clone(), sc))
+                    .collect();
+                ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                return ranked
+                    .into_iter()
+                    .take(2)
+                    .map(|(t, _)| (t, CandidateSource::Dictionary))
+                    .collect();
+            }
+            if let Some(ascii_hit) = pool.iter().skip(1).find(|t| has_ascii_or_digit(t)) {
+                return vec![(ascii_hit.clone(), CandidateSource::Dictionary)];
+            }
+            return Vec::new();
+        }
+
+        // Case 2: Short homophone with left context -> disambiguate top dict candidates via NLL.
+        let reading_chars = reading.chars().count();
+        let has_context = !self.truncate_context_for_api().is_empty();
+        if reading_chars <= 6 && has_context {
+            let mut pool: Vec<String> = Vec::with_capacity(4);
+            pool.push(top1.clone());
+            for ac in system_exact {
+                if !model_candidates.iter().take(2).any(|m| m == &ac.text) && is_non_kana(&ac.text)
+                {
+                    pool.push(ac.text.clone());
+                    if pool.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if pool.len() > 1
+                && let Some(scores) = self.score_dict_candidates(reading, &pool)
+            {
+                let top_score = scores[0];
+                if let Some((best_txt, &best_sc)) = pool
+                    .iter()
+                    .skip(1)
+                    .zip(scores.iter().skip(1))
+                    .max_by(|a, b| a.1.total_cmp(b.1))
+                    && best_sc.is_finite()
+                    && best_sc > top_score + 0.5
+                {
+                    return vec![(best_txt.clone(), CandidateSource::Dictionary)];
+                }
+            }
+        }
+
+        Vec::new()
     }
 
     /// The numbers of `head` (a model answer for `reading`) written the other

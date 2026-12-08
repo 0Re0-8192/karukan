@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use karukan_engine::ModelSource;
 use tracing::debug;
 
-use crate::config::settings::StrategyMode;
+use crate::config::settings::{RerankMode, StrategyMode};
 
 use super::*;
 
@@ -79,6 +79,7 @@ static SYSTEM_DICT_CACHE: std::sync::Mutex<
 pub(super) struct LoadedConverters {
     pub kanji: KanaKanjiConverter,
     pub light_kanji: Option<KanaKanjiConverter>,
+    pub rerank_kanji: Option<KanaKanjiConverter>,
 }
 
 /// A `[models]` key with the source it resolved to; the key is the name
@@ -102,6 +103,7 @@ fn create_converter((name, source): &NamedSource, n_threads: u32) -> Result<Kana
 fn load_converters(
     main: NamedSource,
     light: Option<NamedSource>,
+    rerank: Option<NamedSource>,
     n_threads: u32,
 ) -> Result<LoadedConverters> {
     let kanji = create_converter(&main, n_threads)?;
@@ -117,7 +119,21 @@ fn load_converters(
             None
         }
     });
-    Ok(LoadedConverters { kanji, light_kanji })
+    let rerank_kanji = rerank.and_then(|source| match create_converter(&source, n_threads) {
+        Ok(converter) => {
+            tracing::info!("Rerank model loaded: {}", converter.model_display_name());
+            Some(converter)
+        }
+        Err(e) => {
+            tracing::warn!("Failed to initialize rerank model: {e:#}");
+            None
+        }
+    });
+    Ok(LoadedConverters {
+        kanji,
+        light_kanji,
+        rerank_kanji,
+    })
 }
 
 impl InputMethodEngine {
@@ -187,6 +203,15 @@ impl InputMethodEngine {
                 })
                 .ok()
         });
+        let rerank = (!conv.rerank_model.trim().is_empty() && conv.rerank_mode != RerankMode::Off)
+            .then(|| {
+                named(&conv.rerank_model)
+                    .inspect_err(|e| {
+                        tracing::warn!("invalid rerank_model settings, rerank disabled: {e:#}")
+                    })
+                    .ok()
+            })
+            .flatten();
         let n_threads = conv.n_threads;
 
         let (tx, rx) = mpsc::channel();
@@ -194,7 +219,7 @@ impl InputMethodEngine {
         let spawned = std::thread::Builder::new()
             .name("karukan-model-load".to_string())
             .spawn(move || {
-                match load_converters(main, light, n_threads) {
+                match load_converters(main, light, rerank, n_threads) {
                     // A dead receiver just means the engine was dropped.
                     Ok(loaded) => drop(tx.send(loaded)),
                     Err(e) => {
@@ -220,6 +245,7 @@ impl InputMethodEngine {
             Ok(loaded) => {
                 self.converters.kanji = Some(loaded.kanji);
                 self.converters.light_kanji = loaded.light_kanji;
+                self.converters.rerank_kanji = loaded.rerank_kanji;
                 self.model_loading = None;
                 tracing::info!("Karukan init complete: {}", self.model_name());
             }

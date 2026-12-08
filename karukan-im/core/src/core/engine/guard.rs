@@ -54,6 +54,7 @@ pub(super) struct OverloadGuard {
     budget: Option<Duration>,
     main: Rest,
     light: Rest,
+    rerank: Rest,
 }
 
 impl OverloadGuard {
@@ -118,6 +119,7 @@ impl OverloadGuard {
         match model {
             ModelRole::Main => &self.main,
             ModelRole::Light => &self.light,
+            ModelRole::Rerank => &self.rerank,
         }
     }
 
@@ -125,6 +127,7 @@ impl OverloadGuard {
         match model {
             ModelRole::Main => &mut self.main,
             ModelRole::Light => &mut self.light,
+            ModelRole::Rerank => &mut self.rerank,
         }
     }
 }

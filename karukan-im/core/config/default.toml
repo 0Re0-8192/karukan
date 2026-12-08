@@ -56,6 +56,14 @@ model = "jinen-v2-small-karukan-q8"
 # 軽量モデル（ビームサーチ・自動切替用。[models] のキーを指定する）。既定は jinen-v2-xsmall を
 # 同じ学習にかけたもの（r18x）。元の jinen-v2-xsmall は jinen-v2-xsmall-q8。
 light_model = "jinen-v2-xsmall-karukan-q8"
+# 選択的2段リランク用モデル（[models] のキー。空で無効）
+rerank_model = ""
+# リランク有効範囲: "off" / "space"（Space変換時のみ・推奨）/ "all"（ライブ変換含む）
+rerank_mode = "space"
+# リランク発火閾値（1位と2位のスコア差がこれ未満の迷った入力だけリランクを実行）
+rerank_tau = 1.5
+# リランク時のスコア結合重み: (1 - w) * fast + w * rerank
+rerank_weight = 0.7
 # 推論スレッド数（0 = 全コア使用）
 n_threads = 4
 # 起動時にライブ変換を有効にする（Ctrl+Shift+L で実行中も切替可能）

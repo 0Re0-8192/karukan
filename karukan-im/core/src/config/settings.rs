@@ -150,6 +150,19 @@ pub enum StrategyMode {
     Main,
 }
 
+/// Selective 2-stage rerank mode
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RerankMode {
+    /// Disabled
+    Off,
+    /// Only on explicit Space conversion (recommended for low latency)
+    #[default]
+    Space,
+    /// Both live conversion and Space conversion (protected by timeout_ms)
+    All,
+}
+
 /// Conversion-related settings
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConversionSettings {
@@ -194,6 +207,18 @@ pub struct ConversionSettings {
     pub model: String,
     /// Beam search model (Space conversion, adaptive downgrade): a key in `[models]`
     pub light_model: String,
+    /// Optional larger rerank model key in `[models]` for 2-stage selective reranking
+    #[serde(default)]
+    pub rerank_model: String,
+    /// When selective reranking runs: "off", "space" (default), or "all" (live + space)
+    #[serde(default)]
+    pub rerank_mode: RerankMode,
+    /// Confidence margin threshold (top1 - top2 score) below which rerank_model triggers
+    #[serde(default = "default_rerank_tau")]
+    pub rerank_tau: f32,
+    /// Blend weight for rerank_model score: (1 - w) * fast + w * rerank
+    #[serde(default = "default_rerank_weight")]
+    pub rerank_weight: f32,
     /// Chars the beam covers, snapped to chunk boundaries: the trailing
     /// Japanese chunks fitting this budget, always at least the last one.
     /// A digit/symbol chunk and a manual break both stop the span.
@@ -223,6 +248,14 @@ pub struct ConversionSettings {
     /// Gboard's `probable_key_event`) count in that. Off until a keyboard's
     /// weights have been seen: flat ones would rewrite text typed right
     pub typo_touch: bool,
+}
+
+fn default_rerank_tau() -> f32 {
+    1.5
+}
+
+fn default_rerank_weight() -> f32 {
+    0.7
 }
 
 /// Learning cache settings
