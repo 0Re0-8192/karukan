@@ -80,33 +80,33 @@ struct Security {
 }
 
 impl Security {
-    fn for_current_user() -> anyhow::Result<Self> {
-        let sid = current_user_sid()?;
-        let with_ml = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)S:(ML;;NW;;;ME)");
+    fn from_sddl(sddl: &str) -> anyhow::Result<Self> {
         let mut sd = PSECURITY_DESCRIPTOR::default();
-        let res = unsafe {
+        unsafe {
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                &HSTRING::from(&with_ml),
+                &HSTRING::from(sddl),
                 SDDL_REVISION_1,
                 &mut sd,
                 None,
-            )
-        };
-        if let Err(e) = res {
+            )?;
+        }
+        Ok(Self { sd })
+    }
+
+    fn dacl_only() -> anyhow::Result<Self> {
+        let sid = current_user_sid()?;
+        Self::from_sddl(&format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)"))
+    }
+
+    fn for_current_user() -> anyhow::Result<Self> {
+        let sid = current_user_sid()?;
+        let with_ml = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)S:(ML;;NW;;;ME)");
+        Self::from_sddl(&with_ml).or_else(|e| {
             tracing::debug!(
                 "pipe SDDL with mandatory label failed ({e}); falling back to DACL-only"
             );
-            let dacl_only = format!("D:P(A;;GA;;;{sid})(A;;GA;;;SY)");
-            unsafe {
-                ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                    &HSTRING::from(&dacl_only),
-                    SDDL_REVISION_1,
-                    &mut sd,
-                    None,
-                )?;
-            }
-        }
-        Ok(Self { sd })
+            Self::dacl_only()
+        })
     }
 
     fn attributes(&self) -> SECURITY_ATTRIBUTES {
@@ -177,26 +177,43 @@ impl Drop for ActiveGuard {
 /// started one at the same moment).
 pub fn serve(name: &str, idle_exit: Duration) -> anyhow::Result<()> {
     let path = HSTRING::from(format!(r"\\.\pipe\{name}"));
-    let sec = Security::for_current_user().context("pipe security")?;
+    // DACL-only security descriptor for the server lock mutex: passing a SACL
+    // (`S:(ML;...)`) to CreateMutexW fails with ERROR_PRIVILEGE_NOT_HELD
+    // (0x80070522) in standard medium-integrity user processes.
+    let dacl_sec = Security::dacl_only().context("pipe dacl security")?;
+    let mut sec = Security::for_current_user().context("pipe security")?;
     // One server per name, held for the life of the process. The pipe alone
     // cannot promise that: `FILE_FLAG_FIRST_PIPE_INSTANCE` only fails while
     // an instance exists, and a second server starting in a moment with none
     // would take the name too and share it — two servers, each with its own
     // models in memory (seen: two at once for one pipe name).
     let lock = HSTRING::from(format!(r"Local\{name}"));
-    let mutex =
-        unsafe { CreateMutexW(Some(&sec.attributes()), false, &lock) }.context("server lock")?;
+    let mutex = unsafe { CreateMutexW(Some(&dacl_sec.attributes()), false, &lock) }
+        .context("server lock")?;
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         tracing::info!("{name} is already served; exiting");
         return Ok(());
     }
     // a HANDLE is never closed on drop: the lock goes with the process
     let _ = mutex;
-    let first = match create_instance(&path, &sec, true)? {
-        Instance::Created(h) => h,
-        Instance::Taken => {
+    let first = match create_instance(&path, &sec, true) {
+        Ok(Instance::Created(h)) => h,
+        Ok(Instance::Taken) => {
             tracing::info!("{name} is already served; exiting");
             return Ok(());
+        }
+        Err(e) => {
+            tracing::warn!(
+                "CreateNamedPipeW with mandatory label failed ({e:#}); retrying DACL-only"
+            );
+            sec = dacl_sec;
+            match create_instance(&path, &sec, true)? {
+                Instance::Created(h) => h,
+                Instance::Taken => {
+                    tracing::info!("{name} is already served; exiting");
+                    return Ok(());
+                }
+            }
         }
     };
     tracing::info!("serving {name} (pid={})", std::process::id());
