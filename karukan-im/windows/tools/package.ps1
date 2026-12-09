@@ -13,6 +13,7 @@ param(
     [string]$XsmallGguf = 'D:\Projects\train-data\hf_r18x',
     [string]$Build = 'D:\cargo-target\karukan\release',
     [string]$Setup = 'D:\cargo-target\karukan\release\karukan-setup.exe',
+    [switch]$IncludeModels,
     [switch]$NoZip
 )
 $ErrorActionPreference = 'Stop'
@@ -20,7 +21,7 @@ $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..')).Path
 if (-not $Dist) { $Dist = Join-Path $root 'dist' }
 if (-not $Out) { $Out = Join-Path $root 'release' }
 
-# what goes in, pinned (the published small and xsmall models, the v0.1.0 dictionary)
+# what goes in, pinned (v2 mmap dictionary; optional HF-cached models when -IncludeModels is passed)
 $SmallRepo = 'OReOOreoaaaa/jinen-v2-small-karukan.gguf'; $SmallRev = '21d1ae9183e42bc5dc8e4e4c5935853036ead48b'
 $SmallFile = 'jinen-v2-small-karukan-r18-Q8_0.gguf'
 $XsmallRepo = 'OReOOreoaaaa/jinen-v2-xsmall-karukan.gguf'; $XsmallRev = 'a4b8f49082201cdc863a2c7e2cc11958d0fe11f1'
@@ -29,7 +30,7 @@ $Sha = @{
     $SmallFile                  = '63905c14fa907dd0ea91460135cb19825c31bd3a6ccd539f26dcc919e6ff73aa'
     $XsmallFile                 = '40fbe930b79741dc4c76f5740f68b0d0b845a813269ed6d63de51f1ca476e63d'
     'tokenizer.json'            = '477c91a788bf97e7ed993a4441cfb2c4d60033e505ade17d6c367bc09ed6e6ba'
-    'dict.bin'                  = 'd85fed3c7e408e67f4a5dbe2314338366ed6183e0498d2726bc5a4dcaf5bb83b'
+    'dict.bin'                  = '3bc1ff22be37597a477c7429290e8f00ed8565c3ce89aa2dfa849876649cc6a4'
 }
 function Copy-Checked($src, $dst) {
     $name = Split-Path $src -Leaf
@@ -70,15 +71,16 @@ foreach ($f in 'Microsoft.VC143.CRT\msvcp140.dll', 'Microsoft.VC143.CRT\vcruntim
 # 2. data: the system dictionary only (no learning, no user dictionaries)
 Copy-Checked (Join-Path $Dist 'data\dict.bin') (Join-Path $stage 'data\dict.bin')
 
-# 3. models as a HuggingFace cache under hf\ (the server is started with HF_HOME there)
-$hub = Join-Path $stage 'hf\hub'
-Add-HfCache $hub $SmallRepo $SmallRev @((Join-Path $SmallGguf $SmallFile), (Join-Path $SmallGguf 'tokenizer.json'))
-Add-HfCache $hub $XsmallRepo $XsmallRev @((Join-Path $XsmallGguf $XsmallFile), (Join-Path $XsmallGguf 'tokenizer.json'))
+# 3. models as a HuggingFace cache under hf\ (only when -IncludeModels; otherwise auto-downloaded on first run)
+if ($IncludeModels) {
+    $hub = Join-Path $stage 'hf\hub'
+    Add-HfCache $hub $SmallRepo $SmallRev @((Join-Path $SmallGguf $SmallFile), (Join-Path $SmallGguf 'tokenizer.json'))
+    Add-HfCache $hub $XsmallRepo $XsmallRev @((Join-Path $XsmallGguf $XsmallFile), (Join-Path $XsmallGguf 'tokenizer.json'))
+}
 
-# 4. licenses (both models are the built-in defaults, jinen-v2-small-karukan-q8 and jinen-v2-xsmall-karukan-q8,
-#    so no config is shipped: config\config.toml stays the user's own)
+# 4. licenses (no config is shipped: config\config.toml stays the user's own)
 $lic = Join-Path $stage 'licenses'
-New-Item -ItemType Directory -Force (Join-Path $lic 'karukan'), (Join-Path $lic 'model') | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $lic 'karukan') | Out-Null
 Copy-Item (Join-Path $root 'LICENSE-MIT'), (Join-Path $root 'LICENSE-APACHE') (Join-Path $lic 'karukan')
 Copy-Item (Join-Path $PSScriptRoot 'package\licenses\dict') $lic -Recurse
 # every crate and vendored library (llama.cpp, ...) built into the programs, and the data built in
@@ -88,8 +90,11 @@ if (-not $env:RUSTUP_HOME -and (Test-Path 'D:\Tools\rustup')) { $env:RUSTUP_HOME
     -p karukan-tsf-loader -p karukan-tsf -p karukan-im -p karukan-setup --title 'karukan for Windows' `
     -o (Join-Path $lic 'THIRD_PARTY_NOTICES.txt') | Out-Host
 if ($LASTEXITCODE -ne 0) { throw "third_party_notices.py failed: $LASTEXITCODE" }
-Copy-Item (Join-Path $SmallGguf 'README.md') (Join-Path $lic 'model\jinen-v2-small-karukan.md')
-Copy-Item (Join-Path $XsmallGguf 'README.md') (Join-Path $lic 'model\jinen-v2-xsmall-karukan.md')
+if ($IncludeModels) {
+    New-Item -ItemType Directory -Force (Join-Path $lic 'model') | Out-Null
+    Copy-Item (Join-Path $SmallGguf 'README.md') (Join-Path $lic 'model\jinen-v2-small-karukan.md')
+    Copy-Item (Join-Path $XsmallGguf 'README.md') (Join-Path $lic 'model\jinen-v2-xsmall-karukan.md')
+}
 Copy-Item (Join-Path $PSScriptRoot 'package\README.txt') $stage
 
 # 5. the installer: karukan-setup.exe with this folder packed into it
@@ -111,7 +116,7 @@ foreach ($n in 'setup', 'uninstall') {
 }
 
 #    (bsdtar from System32: fast, and no 2 GB limit)
-$zip = Join-Path $Out ("karukan-windows-{0}.zip" -f (Get-Date -Format 'yyyyMMdd'))
+$zip = Join-Path $Out ("karukan-windows-{0}.zip" -f $setupVersion)
 if (Test-Path $zip) { Remove-Item $zip }
 Push-Location $Out
 try { & "$env:SystemRoot\System32\tar.exe" -a -c -f $zip karukan } finally { Pop-Location }

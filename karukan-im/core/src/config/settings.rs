@@ -673,27 +673,25 @@ num_candidates = 3
     #[test]
     fn test_default_models_resolve() {
         let settings = Settings::default();
-        assert_eq!(settings.conversion.model, "jinen-v2-small-karukan-q8");
-        assert_eq!(
-            settings.conversion.light_model,
-            "jinen-v2-xsmall-karukan-q8"
-        );
+        assert_eq!(settings.conversion.model, "karukan-g6-500-q8");
+        assert_eq!(settings.conversion.light_model, "karukan-g6-500-q8");
+        assert_eq!(settings.conversion.rerank_model, "karukan-t310-1500-q4");
         let source = settings.model_source(&settings.conversion.model).unwrap();
         assert_eq!(
             source,
             ModelSource::HuggingFace {
-                repo: "OReOOreoaaaa/jinen-v2-small-karukan.gguf".to_string(),
-                filename: "jinen-v2-small-karukan-r18-Q8_0.gguf".to_string(),
+                repo: "OReOOreoaaaa/karukan-v3.gguf".to_string(),
+                filename: "g6-500-q8_0.gguf".to_string(),
             }
         );
-        let light = settings
-            .model_source(&settings.conversion.light_model)
+        let rerank = settings
+            .model_source(&settings.conversion.rerank_model)
             .unwrap();
         assert_eq!(
-            light,
+            rerank,
             ModelSource::HuggingFace {
-                repo: "OReOOreoaaaa/jinen-v2-xsmall-karukan.gguf".to_string(),
-                filename: "jinen-v2-xsmall-karukan-r18x-Q8_0.gguf".to_string(),
+                repo: "OReOOreoaaaa/karukan-v3.gguf".to_string(),
+                filename: "t310-1500-q4_k_m.gguf".to_string(),
             }
         );
         for key in settings.models.keys() {

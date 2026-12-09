@@ -48,16 +48,12 @@ max_latency_ms = 100
 # ほかの処理(ゲームなど)で PC が重いときに入力が止まるのを防ぐ。0 で無効。
 timeout_ms = 500
 # メインモデル（[models] で定義したキーを指定する）
-# 既定は jinen-v2-small を IME での使い方（短い読みを左文脈つきで変換、文脈のない打ち始めはふつうの
-# 書き方、くだけた言い方）に合わせて追加学習した Q8_0（r18）。元の jinen-v2-small は jinen-v2-small-q8。
-# Q8_0 は Q5_K_M より大きいが、複数トークンをまとめて評価するときの計算が軽く、
-# 打鍵ごとの変換も Space での変換も速い（精度は同等以上）。
-model = "jinen-v2-small-karukan-q8"
-# 軽量モデル（ビームサーチ・自動切替用。[models] のキーを指定する）。既定は jinen-v2-xsmall を
-# 同じ学習にかけたもの（r18x）。元の jinen-v2-xsmall は jinen-v2-xsmall-q8。
-light_model = "jinen-v2-xsmall-karukan-q8"
+# 既定はカスタム学習済みの karukan-g6-500-q8（初回起動時に Hugging Face から自動ダウンロード）。
+model = "karukan-g6-500-q8"
+# 軽量モデル（ビームサーチ・自動切替用。[models] のキーを指定する）。
+light_model = "karukan-g6-500-q8"
 # 選択的2段リランク用モデル（[models] のキー。空で無効）
-rerank_model = ""
+rerank_model = "karukan-t310-1500-q4"
 # リランク有効範囲: "off" / "space"（Space変換時のみ・推奨）/ "all"（ライブ変換含む）
 rerank_mode = "space"
 # リランク発火閾値（1位と2位のスコア差がこれ未満の迷った入力だけリランクを実行）
@@ -87,6 +83,8 @@ typo_touch = false
 # my-model = "/home/user/models/my-model.gguf"
 
 [models]
+karukan-g6-500-q8 = { repo = "OReOOreoaaaa/karukan-v3.gguf", filename = "g6-500-q8_0.gguf" }
+karukan-t310-1500-q4 = { repo = "OReOOreoaaaa/karukan-v3.gguf", filename = "t310-1500-q4_k_m.gguf" }
 jinen-v2-small-karukan-q8 = { repo = "OReOOreoaaaa/jinen-v2-small-karukan.gguf", filename = "jinen-v2-small-karukan-r18-Q8_0.gguf" }
 jinen-v2-xsmall-karukan-q8 = { repo = "OReOOreoaaaa/jinen-v2-xsmall-karukan.gguf", filename = "jinen-v2-xsmall-karukan-r18x-Q8_0.gguf" }
 jinen-v2-small-q8 = { repo = "togatogah/jinen-v2-small.gguf", filename = "jinen-v2-small-Q8_0.gguf" }
